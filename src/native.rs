@@ -23,11 +23,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
-use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
+use tauri::menu::{AboutMetadata, Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Manager, Runtime, Theme, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
 use tauri_shell_protocol::{
-    close_decision, encode, menu_role_plan, speaks_this_protocol, CloseDecision, Confirm,
+    close_decision, encode, menu_role_plan, speaks_this_protocol, AboutApp, CloseDecision, Confirm,
     DialogButtons, DialogFilter, DialogPress, HeldClose, MenuEntry, MenuRole, MenuRolePlan,
     ShellMessage, CLOSE_ANSWER_WAIT, PROTOCOL_VERSION,
 };
@@ -499,6 +499,7 @@ fn predefined_item<R: Runtime>(
     app: &AppHandle<R>,
     role: MenuRole,
     label: &str,
+    about: Option<&AboutApp>,
 ) -> tauri::Result<PredefinedMenuItem<R>> {
     let text = Some(label);
     match role {
@@ -516,7 +517,16 @@ fn predefined_item<R: Runtime>(
         MenuRole::Unhide => PredefinedMenuItem::show_all(app, text),
         MenuRole::Services => PredefinedMenuItem::services(app, text),
         MenuRole::Front => PredefinedMenuItem::bring_all_to_front(app, text),
-        MenuRole::About => PredefinedMenuItem::about(app, text, None),
+        // Named for the sidecar's app, or Tauri fills in the shell's own name and version.
+        MenuRole::About => PredefinedMenuItem::about(
+            app,
+            text,
+            about.map(|about| AboutMetadata {
+                name: Some(about.name.clone()),
+                version: Some(about.version.clone()),
+                ..Default::default()
+            }),
+        ),
     }
 }
 
@@ -551,11 +561,15 @@ fn menu_item<R: Runtime>(
             enabled,
             accelerator,
             role,
+            about,
             items: None,
         } => match menu_role_plan(role.as_deref(), std::env::consts::OS) {
             MenuRolePlan::Omit => Ok(None),
             MenuRolePlan::Native(role) => Ok(Some(MenuItemKind::Predefined(predefined_item(
-                app, role, label,
+                app,
+                role,
+                label,
+                about.as_ref(),
             )?))),
             MenuRolePlan::Plain => {
                 // An accelerator this platform cannot parse loses the shortcut, not the item.

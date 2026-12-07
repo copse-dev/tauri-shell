@@ -201,6 +201,8 @@ How the shell shows each piece:
   `minimize` or `zoom` entry is a plain item whose click the sidecar runs,
   and any other role is left out. A role the shell does not know is a plain
   item. The sidecar sends Quit and Close as plain items and runs them itself.
+  The `about` entry carries `about: {name, version}` for the About panel, which
+  would otherwise name the shell and its own version.
 - **Trash** uses the `trash` crate.
 - **Theme** is sent at the first window and on every change.
 - **Links:** the deep-link plugin reports `copse://`-style links the OS

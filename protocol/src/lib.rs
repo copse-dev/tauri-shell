@@ -248,8 +248,18 @@ pub enum MenuEntry {
         /// rather than a menu that fails to parse.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         role: Option<String>,
+        /// On the `about` entry: the app the About panel names. Without it
+        /// the panel would name the shell, and its version.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        about: Option<AboutApp>,
         items: Option<Vec<MenuEntry>>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct AboutApp {
+    pub name: String,
+    pub version: String,
 }
 
 /// The OS menu items a sidecar's entry can name in `role`, by Electron's
@@ -574,6 +584,7 @@ mod tests {
                     enabled: true,
                     accelerator: None,
                     role: None,
+                    about: None,
                     items: Some(vec![MenuEntry::Separator { separator: true }]),
                 }],
             }
@@ -600,6 +611,7 @@ mod tests {
                     enabled: true,
                     accelerator: None,
                     role: None,
+                    about: None,
                     items: Some(vec![
                         MenuEntry::Item {
                             id: "m.1.0".into(),
@@ -607,6 +619,7 @@ mod tests {
                             enabled: true,
                             accelerator: None,
                             role: Some("copy".into()),
+                            about: None,
                             items: None,
                         },
                         // A role this shell does not know still parses.
@@ -616,9 +629,33 @@ mod tests {
                             enabled: true,
                             accelerator: None,
                             role: Some("sparkle".into()),
+                            about: None,
                             items: None,
                         },
                     ]),
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn reads_the_app_the_about_entry_names() {
+        assert_eq!(
+            message(
+                r#"@tauri-shell {"op":"menu","items":[{"id":"m.0.0","label":"About Copse","enabled":true,"role":"about","about":{"name":"Copse","version":"1.4.0"}}]}"#
+            ),
+            SidecarMessage::Menu {
+                items: vec![MenuEntry::Item {
+                    id: "m.0.0".into(),
+                    label: "About Copse".into(),
+                    enabled: true,
+                    accelerator: None,
+                    role: Some("about".into()),
+                    about: Some(AboutApp {
+                        name: "Copse".into(),
+                        version: "1.4.0".into(),
+                    }),
+                    items: None,
                 }],
             }
         );
@@ -659,6 +696,7 @@ mod tests {
             enabled: true,
             accelerator: None,
             role: None,
+            about: None,
             items: None,
         };
         let json = serde_json::to_string(&entry).unwrap();
