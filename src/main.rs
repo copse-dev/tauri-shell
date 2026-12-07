@@ -32,7 +32,17 @@ use tauri_shell_protocol::{
     SidecarMessage, PREFIX,
 };
 
+#[cfg(all(feature = "servo", feature = "system-webview"))]
+compile_error!("choose one engine: the `servo` feature or `system-webview`, not both");
+#[cfg(not(any(feature = "servo", feature = "system-webview")))]
+compile_error!("choose an engine: the `servo` feature (the default) or `system-webview`");
+
+/// The runtime the shell's windows use. Named for Servo, the default engine;
+/// the `system-webview` build puts the OS's webview (wry) behind the same name.
+#[cfg(feature = "servo")]
 type ServoRuntime = tauri_runtime_servo::Servo<tauri::EventLoopMessage>;
+#[cfg(feature = "system-webview")]
+type ServoRuntime = tauri::Wry;
 
 /// `#rrggbb` / `#rgb` as the sidecar sends it, to a Tauri colour. Returns None
 /// for anything unparseable so a malformed value simply leaves the default.
@@ -532,7 +542,14 @@ fn main() {
     // waits for the sidecar's hello rather than being dropped.
     let line = Line::new();
     let instance = instance_id();
-    let mut builder = tauri::Builder::<ServoRuntime>::new().manage(line.clone());
+    let builder = tauri::Builder::<ServoRuntime>::new().manage(line.clone());
+    // Servo cannot read custom protocol request bodies; route Tauri's own
+    // internal invokes through the postMessage bridge (the app's IPC does not
+    // use Tauri invokes at all — it rides the sidecar WebSocket). The system
+    // webview reads them, so it keeps Tauri's default.
+    #[cfg(feature = "servo")]
+    let builder = builder.invoke_system(tauri_runtime_servo::INVOKE_SYSTEM_SCRIPT);
+    let mut builder = builder;
     // First, as the plugin asks: a second launch exits before anything else
     // starts, the sidecar included.
     if instance.is_some() {
@@ -554,10 +571,6 @@ fn main() {
                 });
             }
         })
-        // Servo cannot read custom protocol request bodies; route Tauri's own
-        // internal invokes through the postMessage bridge (the app's IPC does
-        // not use Tauri invokes at all — it rides the sidecar WebSocket).
-        .invoke_system(tauri_runtime_servo::INVOKE_SYSTEM_SCRIPT)
         // The frontend, off disk. Registered rather than embedded — see the
         // note on this file. A registered custom scheme gets a tuple origin
         // and counts as potentially trustworthy on the patched engine, so the

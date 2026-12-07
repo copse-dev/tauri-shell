@@ -30,6 +30,48 @@ env:
   CARGO_PROFILE_RELEASE_DEBUG: 0
 
 jobs:
+  # The system-webview shell (see the README): what the app's windowed e2e
+  # suite drives through tauri-driver. Linux only, where WebKitGTK is.
+  system-webview:
+    name: webview-linux-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # The tag asked for, not the default branch: a dispatch for an existing
+      # tag must build that tag.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: install WebKitGTK build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev
+      - uses: dtolnay/rust-toolchain@1.95.0
+      # Locked: this build resolves nothing (no Servo git dependencies), so the
+      # committed lock is complete and a release must build exactly it.
+      - run: cargo build --release --locked --no-default-features --features system-webview
+      - name: package
+        run: |
+          set -euo pipefail
+          name="tauri-shell-webview-linux-x86_64"
+          strip target/release/tauri-shell || true
+          ls -lh target/release/tauri-shell
+          tar -czf "$name.tar.gz" -C target/release tauri-shell
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          cat "$name.tar.gz.sha256"
+      - name: attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          name="tauri-shell-webview-linux-x86_64"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
+            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+                 --title "$TAG" --notes "Prebuilt tauri-shell binaries."
+          gh release upload "$TAG" "$name.tar.gz" "$name.tar.gz.sha256" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
   build:
     name: ${{ matrix.platform.name }}
     strategy:
@@ -45,7 +87,11 @@ jobs:
     timeout-minutes: 180
 
     steps:
+      # The tag asked for, not the default branch: a dispatch for an existing
+      # tag must build that tag.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
       - name: install Servo build dependencies (linux only)
         if: runner.os == 'Linux'
