@@ -55,7 +55,10 @@ jobs:
 
   build:
     name: build the shell
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: on ubuntu-26.04 the image's clang 21 headers
+    # break mozangle's bindgen step (undeclared __builtin_ia32_* intrinsics).
+    # Move this with Servo's own supported image, not ahead of it.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
