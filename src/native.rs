@@ -27,9 +27,9 @@ use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Manager, Runtime, Theme, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
 use tauri_shell_protocol::{
-    close_decision, encode, speaks_this_protocol, CloseDecision, Confirm, DialogButtons,
-    DialogFilter, DialogPress, HeldClose, MenuEntry, ShellMessage, CLOSE_ANSWER_WAIT,
-    PROTOCOL_VERSION,
+    close_decision, encode, menu_role_plan, speaks_this_protocol, CloseDecision, Confirm,
+    DialogButtons, DialogFilter, DialogPress, HeldClose, MenuEntry, MenuRole, MenuRolePlan,
+    ShellMessage, CLOSE_ANSWER_WAIT, PROTOCOL_VERSION,
 };
 
 /// Notifications whose clicks are waited for at once. Each one holds a thread
@@ -485,11 +485,42 @@ pub fn trash(line: &Arc<Line>, id: u64, path: String) {
 // ---------------------------------------------------------------------------
 // The app menu
 
-fn menu_item<R: Runtime>(app: &AppHandle<R>, entry: &MenuEntry) -> tauri::Result<MenuItemKind<R>> {
+/// The OS's own item for `role`, labelled as the sidecar labels it.
+fn predefined_item<R: Runtime>(
+    app: &AppHandle<R>,
+    role: MenuRole,
+    label: &str,
+) -> tauri::Result<PredefinedMenuItem<R>> {
+    let text = Some(label);
+    match role {
+        MenuRole::Undo => PredefinedMenuItem::undo(app, text),
+        MenuRole::Redo => PredefinedMenuItem::redo(app, text),
+        MenuRole::Cut => PredefinedMenuItem::cut(app, text),
+        MenuRole::Copy => PredefinedMenuItem::copy(app, text),
+        MenuRole::Paste => PredefinedMenuItem::paste(app, text),
+        MenuRole::SelectAll => PredefinedMenuItem::select_all(app, text),
+        MenuRole::Minimize => PredefinedMenuItem::minimize(app, text),
+        MenuRole::Zoom => PredefinedMenuItem::maximize(app, text),
+        MenuRole::ToggleFullscreen => PredefinedMenuItem::fullscreen(app, text),
+        MenuRole::Hide => PredefinedMenuItem::hide(app, text),
+        MenuRole::HideOthers => PredefinedMenuItem::hide_others(app, text),
+        MenuRole::Unhide => PredefinedMenuItem::show_all(app, text),
+        MenuRole::Services => PredefinedMenuItem::services(app, text),
+        MenuRole::Front => PredefinedMenuItem::bring_all_to_front(app, text),
+        MenuRole::About => PredefinedMenuItem::about(app, text, None),
+    }
+}
+
+/// The item for `entry`, or `None` for a role this OS has no item for and
+/// the sidecar would not run (`menu_role_plan`).
+fn menu_item<R: Runtime>(
+    app: &AppHandle<R>,
+    entry: &MenuEntry,
+) -> tauri::Result<Option<MenuItemKind<R>>> {
     match entry {
-        MenuEntry::Separator { .. } => Ok(MenuItemKind::Predefined(PredefinedMenuItem::separator(
-            app,
-        )?)),
+        MenuEntry::Separator { .. } => Ok(Some(MenuItemKind::Predefined(
+            PredefinedMenuItem::separator(app)?,
+        ))),
         MenuEntry::Item {
             id,
             label,
@@ -499,69 +530,45 @@ fn menu_item<R: Runtime>(app: &AppHandle<R>, entry: &MenuEntry) -> tauri::Result
         } => {
             let submenu = Submenu::with_id(app, id.as_str(), label, *enabled)?;
             for child in children {
-                submenu.append(&menu_item(app, child)?)?;
+                if let Some(item) = menu_item(app, child)? {
+                    submenu.append(&item)?;
+                }
             }
-            Ok(MenuItemKind::Submenu(submenu))
+            Ok(Some(MenuItemKind::Submenu(submenu)))
         }
         MenuEntry::Item {
             id,
             label,
             enabled,
             accelerator,
+            role,
             items: None,
-        } => {
-            // An accelerator this platform cannot parse loses the shortcut, not the item.
-            let item = MenuItem::with_id(app, id.as_str(), label, *enabled, accelerator.as_deref())
-                .or_else(|_| MenuItem::with_id(app, id.as_str(), label, *enabled, None::<&str>))?;
-            Ok(MenuItemKind::MenuItem(item))
-        }
+        } => match menu_role_plan(role.as_deref(), std::env::consts::OS) {
+            MenuRolePlan::Omit => Ok(None),
+            MenuRolePlan::Native(role) => Ok(Some(MenuItemKind::Predefined(predefined_item(
+                app, role, label,
+            )?))),
+            MenuRolePlan::Plain => {
+                // An accelerator this platform cannot parse loses the shortcut, not the item.
+                let item =
+                    MenuItem::with_id(app, id.as_str(), label, *enabled, accelerator.as_deref())
+                        .or_else(|_| {
+                            MenuItem::with_id(app, id.as_str(), label, *enabled, None::<&str>)
+                        })?;
+                Ok(Some(MenuItemKind::MenuItem(item)))
+            }
+        },
     }
 }
 
-/// Replaces the app menu with the sidecar's. On macOS the default menu stays
-/// underneath: its app and Edit menus carry the copy, paste and quit roles
-/// the sidecar's menu has no way to name, so a sidecar menu with the same
-/// label is merged into the default one rather than replacing it.
+/// Replaces the app menu with the sidecar's. The sidecar's menu names the OS
+/// items itself (`role`), including macOS's app menu, so nothing of Tauri's
+/// default menu is kept.
 pub fn set_menu<R: Runtime>(app: &AppHandle<R>, entries: &[MenuEntry]) -> tauri::Result<()> {
-    #[cfg(target_os = "macos")]
-    let menu = Menu::default(app)?;
-    #[cfg(not(target_os = "macos"))]
     let menu = Menu::new(app)?;
-    let existing: Vec<Submenu<R>> = menu
-        .items()?
-        .into_iter()
-        .filter_map(|item| match item {
-            MenuItemKind::Submenu(submenu) => Some(submenu),
-            _ => None,
-        })
-        .collect();
     for entry in entries {
-        let same_label = match entry {
-            MenuEntry::Item {
-                label,
-                items: Some(_),
-                ..
-            } => existing
-                .iter()
-                .find(|submenu| submenu.text().is_ok_and(|text| text == *label)),
-            _ => None,
-        };
-        match (same_label, entry) {
-            (
-                Some(submenu),
-                MenuEntry::Item {
-                    items: Some(children),
-                    ..
-                },
-            ) => {
-                if !children.is_empty() {
-                    submenu.append(&PredefinedMenuItem::separator(app)?)?;
-                }
-                for child in children {
-                    submenu.append(&menu_item(app, child)?)?;
-                }
-            }
-            _ => menu.append(&menu_item(app, entry)?)?,
+        if let Some(item) = menu_item(app, entry)? {
+            menu.append(&item)?;
         }
     }
     app.set_menu(menu)?;

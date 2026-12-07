@@ -136,7 +136,7 @@ window, an error, the shell going away) is a cancel.
 {"op":"open-dialog","id":2,"winId":1,"directory":true,"multiple":false,"filters":[]}
 {"op":"save-dialog","id":3,"winId":1,"defaultPath":"/home/me/notes.md","filters":[]}
 {"op":"notify","id":4,"title":"Done","body":"…"}
-{"op":"menu","items":[{"id":"m.0","label":"File","enabled":true,"items":[{"separator":true}]}]}
+{"op":"menu","items":[{"id":"m.0","label":"Edit","enabled":true,"items":[{"id":"m.0.0","label":"Copy","enabled":true,"role":"copy"},{"separator":true}]}]}
 {"op":"trash","id":5,"path":"/home/me/old"}
 {"op":"close-answer","winId":1,"close":false}
 ```
@@ -192,10 +192,12 @@ How the shell shows each piece:
   to eight notifications at a time; each one holds a thread until it is
   dismissed. On macOS clicks are not reported, because an unbundled process
   cannot receive them.
-- **The app menu** replaces the window menu. On macOS it goes on top of
-  Tauri's default menu, because that menu holds the copy, paste and quit
-  roles. A sidecar submenu with the same label as a default one is merged
-  into it.
+- **The app menu** replaces Tauri's menu. An entry with a `role` (`copy`,
+  `undo`, `minimize`, `hide`, …) becomes the OS's own item, where the OS has
+  one: Linux has only cut, copy, paste, select all and About. Elsewhere a
+  `minimize` or `zoom` entry is a plain item whose click the sidecar runs,
+  and any other role is left out. A role the shell does not know is a plain
+  item. The sidecar sends Quit and Close as plain items and runs them itself.
 - **Trash** uses the `trash` crate.
 - **Theme** is sent at the first window and on every change.
 - **Links:** the deep-link plugin reports `copse://`-style links the OS

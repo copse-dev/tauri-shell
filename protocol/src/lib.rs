@@ -243,8 +243,113 @@ pub enum MenuEntry {
         label: String,
         enabled: bool,
         accelerator: Option<String>,
+        /// An OS item the sidecar names (`copy`, `minimize`); see [`MenuRole`].
+        /// Kept as text, so a role this shell does not know is a plain item
+        /// rather than a menu that fails to parse.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
         items: Option<Vec<MenuEntry>>,
     },
+}
+
+/// The OS menu items a sidecar's entry can name in `role`, by Electron's
+/// role name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuRole {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    Minimize,
+    Zoom,
+    ToggleFullscreen,
+    Hide,
+    HideOthers,
+    Unhide,
+    Services,
+    Front,
+    About,
+}
+
+impl MenuRole {
+    pub fn parse(role: &str) -> Option<Self> {
+        Some(match role {
+            "undo" => Self::Undo,
+            "redo" => Self::Redo,
+            "cut" => Self::Cut,
+            "copy" => Self::Copy,
+            "paste" => Self::Paste,
+            "selectAll" => Self::SelectAll,
+            "minimize" => Self::Minimize,
+            "zoom" => Self::Zoom,
+            "togglefullscreen" => Self::ToggleFullscreen,
+            "hide" => Self::Hide,
+            "hideOthers" => Self::HideOthers,
+            "unhide" => Self::Unhide,
+            "services" => Self::Services,
+            "front" => Self::Front,
+            "about" => Self::About,
+            _ => return None,
+        })
+    }
+
+    /// Whether the OS has its own item for the role on `os` (as in
+    /// `std::env::consts::OS`), going by what Tauri's predefined items
+    /// support there. Linux has only the clipboard items and About.
+    pub fn native_on(self, os: &str) -> bool {
+        match os {
+            "macos" => true,
+            "windows" => matches!(
+                self,
+                Self::Undo
+                    | Self::Redo
+                    | Self::Cut
+                    | Self::Copy
+                    | Self::Paste
+                    | Self::SelectAll
+                    | Self::Minimize
+                    | Self::Zoom
+                    | Self::Hide
+                    | Self::About
+            ),
+            _ => matches!(
+                self,
+                Self::Cut | Self::Copy | Self::Paste | Self::SelectAll | Self::About
+            ),
+        }
+    }
+
+    /// Whether the sidecar runs the role itself when its item comes back as
+    /// a `menu-click`.
+    pub fn sidecar_runs(self) -> bool {
+        matches!(self, Self::Minimize | Self::Zoom)
+    }
+}
+
+/// How the shell draws an entry, given its `role`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuRolePlan {
+    /// The OS's own item.
+    Native(MenuRole),
+    /// A plain item, whose click goes back to the sidecar.
+    Plain,
+    /// Nothing: no OS item here, and nothing the sidecar would run.
+    Omit,
+}
+
+pub fn menu_role_plan(role: Option<&str>, os: &str) -> MenuRolePlan {
+    let Some(role) = role.and_then(MenuRole::parse) else {
+        return MenuRolePlan::Plain;
+    };
+    if role.native_on(os) {
+        MenuRolePlan::Native(role)
+    } else if role.sidecar_runs() {
+        MenuRolePlan::Plain
+    } else {
+        MenuRolePlan::Omit
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -464,6 +569,7 @@ mod tests {
                     label: "File".into(),
                     enabled: true,
                     accelerator: None,
+                    role: None,
                     items: Some(vec![MenuEntry::Separator { separator: true }]),
                 }],
             }
@@ -475,6 +581,84 @@ mod tests {
                 close: false
             }
         );
+    }
+
+    #[test]
+    fn reads_a_menu_entry_role() {
+        assert_eq!(
+            message(
+                r#"@tauri-shell {"op":"menu","items":[{"id":"m.1","label":"Edit","enabled":true,"items":[{"id":"m.1.0","label":"Copy","enabled":true,"role":"copy"},{"id":"m.1.1","label":"Shiny","enabled":true,"role":"sparkle"}]}]}"#
+            ),
+            SidecarMessage::Menu {
+                items: vec![MenuEntry::Item {
+                    id: "m.1".into(),
+                    label: "Edit".into(),
+                    enabled: true,
+                    accelerator: None,
+                    role: None,
+                    items: Some(vec![
+                        MenuEntry::Item {
+                            id: "m.1.0".into(),
+                            label: "Copy".into(),
+                            enabled: true,
+                            accelerator: None,
+                            role: Some("copy".into()),
+                            items: None,
+                        },
+                        // A role this shell does not know still parses.
+                        MenuEntry::Item {
+                            id: "m.1.1".into(),
+                            label: "Shiny".into(),
+                            enabled: true,
+                            accelerator: None,
+                            role: Some("sparkle".into()),
+                            items: None,
+                        },
+                    ]),
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn draws_a_role_natively_where_the_os_has_it() {
+        use MenuRolePlan::{Native, Omit, Plain};
+        let plan = |role: &str, os: &str| menu_role_plan(Some(role), os);
+        assert_eq!(menu_role_plan(None, "linux"), Plain);
+        assert_eq!(plan("sparkle", "macos"), Plain);
+
+        assert_eq!(plan("copy", "linux"), Native(MenuRole::Copy));
+        assert_eq!(plan("selectAll", "windows"), Native(MenuRole::SelectAll));
+        assert_eq!(plan("undo", "windows"), Native(MenuRole::Undo));
+        assert_eq!(plan("front", "macos"), Native(MenuRole::Front));
+        assert_eq!(
+            plan("togglefullscreen", "macos"),
+            Native(MenuRole::ToggleFullscreen)
+        );
+
+        // No OS item, but the sidecar runs it on a click.
+        assert_eq!(plan("minimize", "linux"), Plain);
+        assert_eq!(plan("zoom", "linux"), Plain);
+        assert_eq!(plan("minimize", "windows"), Native(MenuRole::Minimize));
+
+        // No OS item and nothing to run: left out rather than inert.
+        assert_eq!(plan("undo", "linux"), Omit);
+        assert_eq!(plan("togglefullscreen", "windows"), Omit);
+        assert_eq!(plan("services", "windows"), Omit);
+    }
+
+    #[test]
+    fn writes_no_role_for_a_plain_entry() {
+        let entry = MenuEntry::Item {
+            id: "m.0".into(),
+            label: "File".into(),
+            enabled: true,
+            accelerator: None,
+            role: None,
+            items: None,
+        };
+        let json = serde_json::to_string(&entry).unwrap();
+        assert!(!json.contains("role"), "{json}");
     }
 
     #[test]
