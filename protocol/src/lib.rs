@@ -130,6 +130,91 @@ impl Confirm {
     }
 }
 
+/// The buttons a native message box can show: one, two or three, each with its
+/// own label. The last button of `Two` and `Three` sits in the OS's cancel
+/// slot, which Esc and closing the dialog also answer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DialogButtons {
+    One(String),
+    Two(String, String),
+    Three(String, String, String),
+}
+
+/// What an OS message box reports: a slot, or the label of a custom button.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DialogPress {
+    Ok,
+    Yes,
+    No,
+    Cancel,
+    Custom(String),
+}
+
+/// How a [`Confirm`] is shown, and how what the OS reports maps back to its buttons.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfirmLayout {
+    pub buttons: DialogButtons,
+    /// `slots[i]` is the index, in the sidecar's `buttons`, of the dialog's slot `i`.
+    slots: Vec<usize>,
+    labels: Vec<String>,
+    cancel_id: usize,
+}
+
+impl Confirm {
+    /// The dialog to show, or `None` when it cannot be shown faithfully: no
+    /// buttons or more than three, a `cancelId` that is not one of them, or two
+    /// buttons with the same label (a press could not be told apart). The
+    /// shell answers such a confirm with its cancel button without asking.
+    ///
+    /// The cancel button goes in the OS's cancel slot and the others keep their
+    /// order, so Esc or closing the dialog can only ever mean cancel.
+    pub fn layout(&self) -> Option<ConfirmLayout> {
+        let count = self.buttons.len();
+        if count == 0 || count > 3 || self.cancel_id >= count {
+            return None;
+        }
+        let unique = self
+            .buttons
+            .iter()
+            .enumerate()
+            .all(|(i, label)| !self.buttons[..i].contains(label));
+        if !unique {
+            return None;
+        }
+        let mut slots: Vec<usize> = (0..count).filter(|i| *i != self.cancel_id).collect();
+        slots.push(self.cancel_id);
+        let label = |slot: usize| self.buttons[slots[slot]].clone();
+        let buttons = match count {
+            1 => DialogButtons::One(label(0)),
+            2 => DialogButtons::Two(label(0), label(1)),
+            _ => DialogButtons::Three(label(0), label(1), label(2)),
+        };
+        Some(ConfirmLayout {
+            buttons,
+            labels: self.buttons.clone(),
+            slots,
+            cancel_id: self.cancel_id,
+        })
+    }
+}
+
+impl ConfirmLayout {
+    /// The sidecar's index for what the OS reported, or `None` for anything
+    /// that is not one of this dialog's buttons (which [`Confirm::answer`]
+    /// turns into the cancel button).
+    pub fn pressed(&self, press: &DialogPress) -> Option<usize> {
+        let slot = |slot: usize| self.slots.get(slot).copied();
+        match (press, &self.buttons) {
+            (DialogPress::Custom(label), _) => self.labels.iter().position(|own| own == label),
+            (DialogPress::Cancel, _) => Some(self.cancel_id),
+            (DialogPress::Ok, DialogButtons::One(_) | DialogButtons::Two(..)) => slot(0),
+            (DialogPress::Yes, DialogButtons::Three(..)) => slot(0),
+            (DialogPress::No, DialogButtons::Three(..)) => slot(1),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct DialogFilter {
     pub name: String,
@@ -204,8 +289,13 @@ pub enum SidecarLine<'a> {
         op: String,
         id: Option<u64>,
     },
-    /// A known message with fields that do not fit it, or not JSON at all.
-    Malformed(String),
+    /// A known message with fields that do not fit it, or not JSON at all. `id`
+    /// is set when the payload is a JSON object with a numeric `id`, so the
+    /// request can still be answered (with `error`) rather than left waiting.
+    Malformed {
+        id: Option<u64>,
+        error: String,
+    },
 }
 
 pub fn decode_sidecar_line(line: &str) -> SidecarLine<'_> {
@@ -214,20 +304,26 @@ pub fn decode_sidecar_line(line: &str) -> SidecarLine<'_> {
     };
     let value: serde_json::Value = match serde_json::from_str(payload) {
         Ok(value) => value,
-        Err(error) => return SidecarLine::Malformed(error.to_string()),
+        Err(error) => {
+            return SidecarLine::Malformed {
+                id: None,
+                error: error.to_string(),
+            }
+        }
     };
+    let id = value.get("id").and_then(|id| id.as_u64());
     let op = value
         .get("op")
         .and_then(|op| op.as_str())
         .map(str::to_owned);
     match op {
-        Some(op) if !SIDECAR_OPS.contains(&op.as_str()) => SidecarLine::Unknown {
-            id: value.get("id").and_then(|id| id.as_u64()),
-            op,
-        },
+        Some(op) if !SIDECAR_OPS.contains(&op.as_str()) => SidecarLine::Unknown { id, op },
         _ => match serde_json::from_value::<SidecarMessage>(value) {
             Ok(message) => SidecarLine::Message(message),
-            Err(error) => SidecarLine::Malformed(error.to_string()),
+            Err(error) => SidecarLine::Malformed {
+                id,
+                error: error.to_string(),
+            },
         },
     }
 }
@@ -238,6 +334,16 @@ pub fn answer_unknown(op: &str, id: Option<u64>) -> Option<ShellMessage> {
     id.map(|id| ShellMessage::Error {
         id,
         message: format!("this shell does not know '{op}'"),
+    })
+}
+
+/// The answer to a message this shell could not read: an `error` when it named
+/// an `id`, so a request the sidecar is waiting on is settled as a cancel
+/// rather than left open; nothing otherwise.
+pub fn answer_malformed(id: Option<u64>, error: &str) -> Option<ShellMessage> {
+    id.map(|id| ShellMessage::Error {
+        id,
+        message: format!("this shell could not read the request: {error}"),
     })
 }
 
@@ -318,11 +424,11 @@ mod tests {
         );
         assert!(matches!(
             decode_sidecar_line(r#"@tauri-shell {"op":"confirm","id":1}"#),
-            SidecarLine::Malformed(_)
+            SidecarLine::Malformed { id: Some(1), .. }
         ));
         assert!(matches!(
             decode_sidecar_line("@tauri-shell not json"),
-            SidecarLine::Malformed(_)
+            SidecarLine::Malformed { id: None, .. }
         ));
     }
 
@@ -336,6 +442,30 @@ mod tests {
             })
         );
         assert_eq!(answer_unknown("badge", None), None);
+    }
+
+    #[test]
+    fn answers_a_malformed_request_with_an_error_so_it_does_not_hang() {
+        let SidecarLine::Malformed { id, error } = decode_sidecar_line(
+            r#"@tauri-shell {"op":"confirm","id":12,"winId":1,"buttons":"not a list"}"#,
+        ) else {
+            panic!("expected a malformed line")
+        };
+        assert_eq!(id, Some(12));
+        assert!(matches!(
+            answer_malformed(id, &error),
+            Some(ShellMessage::Error { id: 12, .. })
+        ));
+        // A malformed notice, or a request whose id is not a number, has no one to answer.
+        for line in [
+            r#"@tauri-shell {"op":"menu","items":"nope"}"#,
+            r#"@tauri-shell {"op":"trash","id":"7"}"#,
+        ] {
+            let SidecarLine::Malformed { id, error } = decode_sidecar_line(line) else {
+                panic!("expected a malformed line: {line}")
+            };
+            assert_eq!(answer_malformed(id, &error), None);
+        }
     }
 
     #[test]
@@ -368,6 +498,76 @@ mod tests {
                 ShellMessage::ConfirmAnswer { id: 3, response: 1 }
             );
         }
+    }
+
+    fn confirm(buttons: &[&str], cancel_id: usize) -> Confirm {
+        Confirm {
+            id: 8,
+            win_id: 1,
+            kind: "warning".into(),
+            title: None,
+            message: "Send my keys?".into(),
+            detail: None,
+            buttons: buttons.iter().map(|label| label.to_string()).collect(),
+            default_id: cancel_id,
+            cancel_id,
+        }
+    }
+
+    #[test]
+    fn puts_the_cancel_button_in_the_os_cancel_slot() {
+        // Cancel first: Esc (the OS's Cancel) must still be Cancel, never "Send my keys".
+        let dialog = confirm(&["Cancel", "Send my keys"], 0);
+        let layout = dialog.layout().expect("two buttons can be shown");
+        assert_eq!(
+            layout.buttons,
+            DialogButtons::Two("Send my keys".into(), "Cancel".into())
+        );
+        assert_eq!(layout.pressed(&DialogPress::Cancel), Some(0));
+        assert_eq!(layout.pressed(&DialogPress::Ok), Some(1));
+        assert_eq!(
+            layout.pressed(&DialogPress::Custom("Cancel".into())),
+            Some(0)
+        );
+        assert_eq!(
+            layout.pressed(&DialogPress::Custom("Send my keys".into())),
+            Some(1)
+        );
+
+        let three = confirm(&["Keep", "Cancel", "Discard"], 1);
+        let layout = three.layout().expect("three buttons can be shown");
+        assert_eq!(
+            layout.buttons,
+            DialogButtons::Three("Keep".into(), "Discard".into(), "Cancel".into())
+        );
+        assert_eq!(layout.pressed(&DialogPress::Yes), Some(0));
+        assert_eq!(layout.pressed(&DialogPress::No), Some(2));
+        assert_eq!(layout.pressed(&DialogPress::Cancel), Some(1));
+    }
+
+    #[test]
+    fn answers_cancel_for_a_press_that_is_not_a_button() {
+        let dialog = confirm(&["Keep running", "Cancel"], 1);
+        let layout = dialog.layout().expect("two buttons can be shown");
+        for press in [
+            DialogPress::Yes,
+            DialogPress::No,
+            DialogPress::Custom("Keep Running".into()),
+        ] {
+            assert_eq!(layout.pressed(&press), None, "{press:?}");
+            assert_eq!(
+                dialog.answer(layout.pressed(&press)),
+                ShellMessage::ConfirmAnswer { id: 8, response: 1 }
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_to_show_a_dialog_it_cannot_show_faithfully() {
+        assert_eq!(confirm(&[], 0).layout(), None);
+        assert_eq!(confirm(&["A", "B", "C", "D"], 3).layout(), None);
+        assert_eq!(confirm(&["OK", "Cancel"], 2).layout(), None);
+        assert_eq!(confirm(&["Yes", "Yes", "Cancel"], 2).layout(), None);
     }
 
     #[test]

@@ -73,3 +73,14 @@ jobs:
       - run: cargo build
       - name: report the binary size
         run: ls -lh target/debug/tauri-shell
+      # cargo build resolves any dependency Cargo.lock is missing. A lock that
+      # changed here is published so it can be committed: resolving it locally
+      # means fetching Servo's git dependencies.
+      - name: report whether Cargo.lock changed
+        if: always()
+        run: git diff --stat --exit-code Cargo.lock || echo "::warning::Cargo.lock was updated by the build; commit the artifact"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Cargo.lock
+          path: Cargo.lock

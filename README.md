@@ -26,6 +26,7 @@ TAURI_SHELL_SIDECAR_ENTRY=path/to/dist/sidecar/index.js \
 | `TAURI_SHELL_SIDECAR_NODE` | `node` | the node binary to spawn it with |
 | `TAURI_SHELL_SCHEME` | `app` | the scheme the frontend is served under |
 | `TAURI_SHELL_APP_NAME` | `Tauri Shell` | tauri's default menu and Linux desktop integration |
+| `TAURI_SHELL_INSTANCE_ID` | unset | keys the single-instance plugin; unset, second launches are not forwarded |
 
 The sidecar is spawned with `TAURI_SHELL=1` in its environment, so it can tell
 it is running under this shell rather than under Electron.
@@ -110,10 +111,9 @@ seconds.
 Version 2 of the line moves the native pieces around a window into the shell:
 message boxes, file pickers, notifications, the app menu, the trash, the OS
 theme and links. It is defined, with its codec, in [`protocol/`](protocol/), a
-crate of its own so it builds and tests without Servo. **This binary does not
-speak it yet**: wiring it into `src/main.rs`, with the single-instance and
-deep-link plugins, is the next change, and the release that carries it is
-the first to say `hello`.
+crate of its own so it builds and tests without Servo. The shell's side of it
+is [`src/native.rs`](src/native.rs). The shell writes its `hello` as the
+first line on the sidecar's stdin, when it spawns the sidecar.
 
 Both ends open with `hello` and the version they speak:
 
@@ -156,16 +156,57 @@ window, an error, the shell going away) is a cancel.
 ```
 
 A shell that speaks version 2 holds an OS close until `close-answer` arrives
-for that window. A message either end does not know is ignored, or, if it
-carries an `id`, answered with `error`.
+for that window, once the sidecar has said hello with version 2. To an older
+sidecar the close is reported after the fact, as before. A message either end
+does not know is ignored, or, if it carries an `id`, answered with `error`.
+The same goes for a request this shell cannot read: if it has a numeric `id`,
+the shell answers it with `error`, because the sidecar waits for every
+answer.
+
+How the shell shows each piece:
+
+- **Message boxes** use the dialog plugin, parented to the window. An OS
+  message box has at most three buttons, and the sidecar's cancel button
+  always goes in the OS's cancel slot, so Esc or closing the dialog can only
+  mean cancel. A confirm the shell cannot show faithfully is answered with
+  its cancel button without asking. That covers a window that is not open,
+  more than three buttons, a `cancelId` that is not one of the buttons, and
+  two buttons with the same label.
+- **File pickers** also use the dialog plugin. `defaultPath` is a directory
+  to start in, or a file to suggest.
+- **Notifications** use `notify-rust`. On Linux a click is reported. On
+  macOS clicks are not reported, because an unbundled process cannot
+  receive them.
+- **The app menu** replaces the window menu. On macOS it goes on top of
+  Tauri's default menu, because that menu holds the copy, paste and quit
+  roles. A sidecar submenu with the same label as a default one is merged
+  into it.
+- **Trash** uses the `trash` crate.
+- **Theme** is sent at the first window and on every change.
+- **Links:** the deep-link plugin reports `copse://`-style links the OS
+  opens the shell with (macOS) as `open-url`. A link that arrives before the
+  sidecar's hello waits for it.
+- **Second launches:** with `TAURI_SHELL_INSTANCE_ID` set (a reverse-DNS
+  name, one per profile), a second launch with the same id hands its
+  arguments to the first as `second-launch` and exits. On Linux a link
+  arrives that way, in the arguments. Without the id every launch runs, and
+  the sidecar's own profile lock refuses a second client of a profile.
 
 ## The frontend gets no Tauri capabilities
 
 [`capabilities/frontend.json`](capabilities/frontend.json) grants the page in
 every window nothing: no dialog, shell, filesystem or notification
 permission, so a page script can neither open a native dialog nor answer one.
-`protocol/tests/frontend_capabilities.rs` fails CI if a permission is added,
-or if `tauri.conf.json` enables another capability or `withGlobalTauri`.
+The plugins the shell uses (dialog, deep link, single instance) are called by
+the shell's Rust code, never by the page. `build.rs` passes the app's own
+commands to tauri-build's `AppManifest` (none today), so an app command, if
+one is ever added, needs a permission like any plugin command.
+`protocol/tests/frontend_capabilities.rs` fails CI in any of these cases:
+
+- a permission is added;
+- `tauri.conf.json` enables another capability or `withGlobalTauri`;
+- `src/` grants a capability in code;
+- `src/` registers a command that `build.rs` does not list.
 
 ## Why the frontend is served, not embedded
 

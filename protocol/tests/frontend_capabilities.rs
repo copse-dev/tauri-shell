@@ -93,3 +93,85 @@ fn the_config_adds_no_capability_and_no_global_tauri() {
         "tauri.conf.json enables {names:?}; only the empty frontend capability may be"
     );
 }
+
+/// The shell's Rust sources, comments stripped, so a mention in prose does not count.
+fn shell_sources() -> Vec<(PathBuf, String)> {
+    let mut sources = Vec::new();
+    let mut dirs = vec![shell_root().join("src")];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
+        {
+            let path = entry.expect("readable source directory").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                let text = fs::read_to_string(&path).expect("readable source");
+                let code: String = text
+                    .lines()
+                    .map(|line| line.split("//").next().unwrap_or(""))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                sources.push((path, code));
+            }
+        }
+    }
+    sources
+}
+
+/// The names in build.rs's `APP_COMMANDS`.
+fn app_commands() -> Vec<String> {
+    let build = fs::read_to_string(shell_root().join("build.rs")).expect("build.rs");
+    let list = build
+        .split("const APP_COMMANDS: &[&str] = &[")
+        .nth(1)
+        .and_then(|rest| rest.split("];").next())
+        .expect("build.rs declares APP_COMMANDS");
+    list.split(',')
+        .map(|name| name.trim().trim_matches('"').to_string())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+#[test]
+fn the_page_can_call_no_app_command_the_capabilities_do_not_grant() {
+    let build = fs::read_to_string(shell_root().join("build.rs")).expect("build.rs");
+    assert!(
+        build.contains(".app_manifest(") && build.contains(".commands(APP_COMMANDS)"),
+        "build.rs must pass APP_COMMANDS to tauri-build's AppManifest, or app commands skip the ACL"
+    );
+    let listed = app_commands();
+    for (path, code) in shell_sources() {
+        for granting in ["add_capability", ".capabilities(", "Capability {"] {
+            assert!(
+                !code.contains(granting),
+                "{} grants a capability in code ({granting}); the frontend's set is capabilities/ alone",
+                path.display()
+            );
+        }
+        let handlers = code.matches("invoke_handler(").count();
+        let generated: Vec<&str> = code
+            .split("generate_handler![")
+            .skip(1)
+            .filter_map(|rest| rest.split(']').next())
+            .collect();
+        assert_eq!(
+            handlers,
+            generated.len(),
+            "{}: every invoke_handler must be a generate_handler! list this test can read",
+            path.display()
+        );
+        for name in generated
+            .iter()
+            .flat_map(|list| list.split(','))
+            .map(|name| name.trim().rsplit("::").next().unwrap_or("").to_string())
+            .filter(|name| !name.is_empty())
+        {
+            assert!(
+                listed.contains(&name),
+                "{} registers the command '{name}', which build.rs's APP_COMMANDS does not list, \
+                 so the page could call it without a permission",
+                path.display()
+            );
+        }
+    }
+}
