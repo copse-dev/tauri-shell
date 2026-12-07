@@ -13,6 +13,8 @@
 //! anything else (no window, an error, a shell going away) is its cancel
 //! button ([`Confirm::answer`]).
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 
 /// Marks the sidecar's protocol lines on its stdout.
@@ -275,6 +277,63 @@ pub enum ShellMessage {
     OpenUrl { url: String },
     #[serde(rename = "second-launch")]
     SecondLaunch { argv: Vec<String>, cwd: String },
+}
+
+// ---------------------------------------------------------------------------
+// Held closes
+
+/// How long a held OS close waits for the sidecar's `close-answer` before a
+/// close requested again may go through, if the sidecar has sent nothing at
+/// all in that time. A sidecar that cannot answer (one that took the shell for
+/// one that never said hello, or one that is stuck) must not leave a window
+/// that cannot close. A sidecar that is alive but slow keeps its veto.
+pub const CLOSE_ANSWER_WAIT: Duration = Duration::from_secs(10);
+
+/// An OS close the shell is holding: when it was first reported, and when last.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeldClose {
+    pub first: Instant,
+    pub last: Instant,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum CloseDecision {
+    /// Hold the close, and remember this hold.
+    Hold(HeldClose),
+    /// Let the OS close go through.
+    GoThrough,
+}
+
+/// Whether an OS close requested `now` is held again or goes through, given
+/// the hold so far and when the sidecar last wrote any line (`heard`).
+///
+/// It goes through only when the hold began at least [`CLOSE_ANSWER_WAIT`]
+/// ago and the sidecar has written nothing since. A hold whose last report is
+/// older than twice the wait is stale (the user left it) and starts over, so
+/// an old entry cannot let a fresh click straight through.
+pub fn close_decision(
+    held: Option<HeldClose>,
+    heard: Option<Instant>,
+    now: Instant,
+) -> CloseDecision {
+    let fresh = HeldClose {
+        first: now,
+        last: now,
+    };
+    let Some(held) = held else {
+        return CloseDecision::Hold(fresh);
+    };
+    if now.duration_since(held.last) >= CLOSE_ANSWER_WAIT * 2 {
+        return CloseDecision::Hold(fresh);
+    }
+    let silent = heard.is_none_or(|heard| heard < held.first);
+    if silent && now.duration_since(held.first) >= CLOSE_ANSWER_WAIT {
+        return CloseDecision::GoThrough;
+    }
+    CloseDecision::Hold(HeldClose {
+        first: held.first,
+        last: now,
+    })
 }
 
 /// One line for the sidecar's stdin, newline included.
@@ -614,6 +673,65 @@ mod tests {
         assert_eq!(confirm(&["A", "B", "C", "D"], 3, 3).layout(), None);
         assert_eq!(confirm(&["OK", "Cancel"], 1, 2).layout(), None);
         assert_eq!(confirm(&["Yes", "Yes", "Cancel"], 2, 2).layout(), None);
+    }
+
+    fn after(start: Instant, secs: u64) -> Instant {
+        start + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn lets_a_close_through_only_when_the_sidecar_has_been_silent_for_the_wait() {
+        let start = Instant::now();
+        let CloseDecision::Hold(held) = close_decision(None, None, start) else {
+            panic!("the first close is held")
+        };
+        // Clicked again before the wait: still held, however silent the sidecar.
+        assert!(matches!(
+            close_decision(Some(held), None, after(start, 3)),
+            CloseDecision::Hold(_)
+        ));
+        // After the wait, with nothing from the sidecar since the hold began: through.
+        assert_eq!(
+            close_decision(Some(held), None, after(start, 11)),
+            CloseDecision::GoThrough
+        );
+        // A line heard only before the hold began does not count.
+        let CloseDecision::Hold(later_hold) = close_decision(None, None, after(start, 1)) else {
+            panic!("the first close is held")
+        };
+        assert_eq!(
+            close_decision(Some(later_hold), Some(start), after(start, 12)),
+            CloseDecision::GoThrough
+        );
+    }
+
+    #[test]
+    fn keeps_the_veto_of_a_sidecar_that_is_alive_but_slow() {
+        let start = Instant::now();
+        let held = HeldClose {
+            first: start,
+            last: after(start, 8),
+        };
+        assert!(matches!(
+            close_decision(Some(held), Some(after(start, 5)), after(start, 12)),
+            CloseDecision::Hold(HeldClose { first, .. }) if first == start
+        ));
+    }
+
+    #[test]
+    fn starts_a_stale_hold_over_rather_than_letting_a_fresh_click_through() {
+        let start = Instant::now();
+        let held = HeldClose {
+            first: start,
+            last: start,
+        };
+        assert_eq!(
+            close_decision(Some(held), None, after(start, 25)),
+            CloseDecision::Hold(HeldClose {
+                first: after(start, 25),
+                last: after(start, 25),
+            })
+        );
     }
 
     #[test]

@@ -20,22 +20,17 @@ use std::path::{Path, PathBuf};
 use std::process::ChildStdin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Manager, Runtime, Theme, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
 use tauri_shell_protocol::{
-    encode, speaks_this_protocol, Confirm, DialogButtons, DialogFilter, DialogPress, MenuEntry,
-    ShellMessage, PROTOCOL_VERSION,
+    close_decision, encode, speaks_this_protocol, CloseDecision, Confirm, DialogButtons,
+    DialogFilter, DialogPress, HeldClose, MenuEntry, ShellMessage, CLOSE_ANSWER_WAIT,
+    PROTOCOL_VERSION,
 };
-
-/// How long a held OS close waits for the sidecar's `close-answer`. A close
-/// requested again after that goes through: a sidecar that never answers (one
-/// that took this shell for one that never said hello, a window it does not
-/// know, or one that is stuck) must not leave a window that cannot close.
-pub const CLOSE_ANSWER_WAIT: Duration = Duration::from_secs(10);
 
 /// Notifications whose clicks are waited for at once. Each one holds a thread
 /// until the notification is dismissed, so past this many a notification is
@@ -65,8 +60,10 @@ pub struct Line {
     stdin: Mutex<Option<ChildStdin>>,
     greeting: Mutex<Greeting>,
     protocol_2: AtomicBool,
-    /// Windows whose OS close is held, and since when, for the sidecar's `close-answer`.
-    held_closes: Mutex<HashMap<u64, Instant>>,
+    /// Windows whose OS close is held for the sidecar's `close-answer`.
+    held_closes: Mutex<HashMap<u64, HeldClose>>,
+    /// When the sidecar last wrote any line to its stdout.
+    last_heard: Mutex<Option<Instant>>,
     theme_sent: AtomicBool,
     notifications_waiting: AtomicUsize,
 }
@@ -143,27 +140,39 @@ impl Line {
         });
     }
 
+    /// The sidecar wrote a line (any line, logging included): it is alive.
+    pub fn heard_from_sidecar(&self) {
+        if let Ok(mut last) = self.last_heard.lock() {
+            *last = Some(Instant::now());
+        }
+    }
+
     /// An OS close of `win_id`: whether to hold it for the sidecar's answer.
-    /// Every OS close is reported, so a close the sidecar missed is asked
-    /// again; one requested after [`CLOSE_ANSWER_WAIT`] without an answer goes
-    /// through.
+    /// Every OS close is reported, so a close the sidecar missed is asked again.
     pub fn hold_close(&self, win_id: u64) -> bool {
         if !self.speaks_protocol_2() {
             return false;
         }
+        let now = Instant::now();
+        let heard = self.last_heard.lock().ok().and_then(|last| *last);
         let Ok(mut held) = self.held_closes.lock() else {
             return false;
         };
-        let since = *held.entry(win_id).or_insert_with(Instant::now);
-        if since.elapsed() >= CLOSE_ANSWER_WAIT {
-            eprintln!(
-                "[shell] no close-answer for window {win_id} in {}s: closing it",
-                CLOSE_ANSWER_WAIT.as_secs()
-            );
-            held.remove(&win_id);
-            return false;
+        let decision = close_decision(held.get(&win_id).copied(), heard, now);
+        match decision {
+            CloseDecision::GoThrough => {
+                eprintln!(
+                    "[shell] window {win_id}: no close-answer and nothing from the sidecar in {}s: closing it",
+                    CLOSE_ANSWER_WAIT.as_secs()
+                );
+                held.remove(&win_id);
+                false
+            }
+            CloseDecision::Hold(entry) => {
+                held.insert(win_id, entry);
+                true
+            }
         }
-        true
     }
 
     fn release_close(&self, win_id: u64) -> bool {
@@ -219,6 +228,30 @@ fn dialog_press(result: MessageDialogResult) -> DialogPress {
     }
 }
 
+/// A confirm's answer, sent exactly once: with the button pressed, or, if
+/// it is dropped unsent (the dialog never ran, its closure was dropped, its
+/// thread panicked), with the cancel button.
+struct ConfirmReply {
+    line: Arc<Line>,
+    confirm: Option<Confirm>,
+}
+
+impl ConfirmReply {
+    fn send(mut self, pressed: Option<usize>) {
+        if let Some(confirm) = self.confirm.take() {
+            self.line.send(&confirm.answer(pressed));
+        }
+    }
+}
+
+impl Drop for ConfirmReply {
+    fn drop(&mut self) {
+        if let Some(confirm) = self.confirm.take() {
+            self.line.send(&confirm.answer(None));
+        }
+    }
+}
+
 pub fn confirm<R: Runtime>(app: &AppHandle<R>, line: &Arc<Line>, confirm: Confirm) {
     let Some(parent) = window(app, confirm.win_id) else {
         eprintln!(
@@ -254,7 +287,10 @@ pub fn confirm<R: Runtime>(app: &AppHandle<R>, line: &Arc<Line>, confirm: Confir
     };
     let title = confirm.title.clone().unwrap_or_default();
     let level = dialog_level(&confirm.kind);
-    let answer_line = line.clone();
+    let reply = ConfirmReply {
+        line: line.clone(),
+        confirm: Some(confirm),
+    };
     let shown = app.run_on_main_thread(move || {
         let dialog = AsyncMessageDialog::new()
             .set_level(level)
@@ -265,10 +301,10 @@ pub fn confirm<R: Runtime>(app: &AppHandle<R>, line: &Arc<Line>, confirm: Confir
             .show();
         std::thread::spawn(move || {
             let result = tauri::async_runtime::block_on(dialog);
-            let pressed = layout.pressed(&dialog_press(result));
-            answer_line.send(&confirm.answer(pressed));
+            reply.send(layout.pressed(&dialog_press(result)));
         });
     });
+    // On an error the closure, and with it the reply, is dropped: a cancel.
     if let Err(error) = shown {
         eprintln!("[shell] could not show a confirm: {error}");
     }
@@ -406,9 +442,12 @@ pub fn notify(line: &Arc<Line>, app_name: Option<String>, id: u64, title: String
         if cfg!(all(unix, not(target_os = "macos"))) {
             line.notifications_waiting.fetch_sub(1, Ordering::SeqCst);
         }
-        if let Err(error) = notification.show() {
-            eprintln!("[shell] notification {id} failed: {error}");
-        }
+        // Off the line's reader thread: a first show can be slow (macOS).
+        std::thread::spawn(move || {
+            if let Err(error) = notification.show() {
+                eprintln!("[shell] notification {id} failed: {error}");
+            }
+        });
         return;
     }
     let line = line.clone();

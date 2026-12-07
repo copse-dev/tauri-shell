@@ -431,6 +431,7 @@ fn read_sidecar(
         let reader = BufReader::new(stdout);
         for text in reader.lines() {
             let Ok(text) = text else { break };
+            line.heard_from_sidecar();
             match decode_sidecar_line(&text) {
                 SidecarLine::Log(log) => println!("[sidecar] {log}"),
                 SidecarLine::Message(message) => {

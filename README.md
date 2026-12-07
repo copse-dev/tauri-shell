@@ -158,8 +158,11 @@ window, an error, the shell going away) is a cancel.
 A shell that speaks version 2 holds an OS close until `close-answer` arrives
 for that window, once the sidecar has said hello with version 2. Every OS
 close is reported, so a close the sidecar missed is asked again. A close
-requested after ten seconds with no answer goes through, so a sidecar that
-never answers cannot leave a window that will not close. While the sidecar
+goes through without an answer only if two things hold: the hold began at
+least ten seconds ago, and the sidecar has written no line at all since. A
+sidecar that cannot answer can't leave a window that will not close, and
+one that is alive but slow keeps its veto. A hold whose last report is more
+than twenty seconds old starts over. While the sidecar
 runs, the OS quit (Cmd-Q on macOS) does nothing: quitting is the sidecar's
 call, made from its own menu, and protocol 2 has no message to ask it. To an older
 sidecar the close is reported after the fact, as before. A message either end
