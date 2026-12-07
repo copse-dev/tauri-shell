@@ -130,9 +130,10 @@ impl Confirm {
     }
 }
 
-/// The buttons a native message box can show: one, two or three, each with its
-/// own label. The last button of `Two` and `Three` sits in the OS's cancel
-/// slot, which Esc and closing the dialog also answer.
+/// The buttons a native message box shows, in order. The first is the
+/// dialog's default, the one Return presses: macOS's NSAlert, Windows' task
+/// dialog (`nDefaultButton` 0) and GTK (no default response, first button in
+/// focus order) all make it so.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DialogButtons {
     One(String),
@@ -140,7 +141,8 @@ pub enum DialogButtons {
     Three(String, String, String),
 }
 
-/// What an OS message box reports: a slot, or the label of a custom button.
+/// What the OS reports for a message box: the label of the button pressed, or
+/// anything else, which is a dismissal (Esc, closing it, a failure).
 #[derive(Debug, Clone, PartialEq)]
 pub enum DialogPress {
     Ok,
@@ -154,10 +156,7 @@ pub enum DialogPress {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfirmLayout {
     pub buttons: DialogButtons,
-    /// `slots[i]` is the index, in the sidecar's `buttons`, of the dialog's slot `i`.
-    slots: Vec<usize>,
     labels: Vec<String>,
-    cancel_id: usize,
 }
 
 impl Confirm {
@@ -166,8 +165,11 @@ impl Confirm {
     /// buttons with the same label (a press could not be told apart). The
     /// shell answers such a confirm with its cancel button without asking.
     ///
-    /// The cancel button goes in the OS's cancel slot and the others keep their
-    /// order, so Esc or closing the dialog can only ever mean cancel.
+    /// The button Return should press goes first: `defaultId`, as Electron
+    /// honours it, or the cancel button when `defaultId` is not a button. The
+    /// others keep their order. No position stands for cancel: Esc only binds
+    /// to a button titled "Cancel" on macOS, so a dismissal is told from a
+    /// press by the OS reporting no label ([`ConfirmLayout::pressed`]).
     pub fn layout(&self) -> Option<ConfirmLayout> {
         let count = self.buttons.len();
         if count == 0 || count > 3 || self.cancel_id >= count {
@@ -181,9 +183,14 @@ impl Confirm {
         if !unique {
             return None;
         }
-        let mut slots: Vec<usize> = (0..count).filter(|i| *i != self.cancel_id).collect();
-        slots.push(self.cancel_id);
-        let label = |slot: usize| self.buttons[slots[slot]].clone();
+        let default = if self.default_id < count {
+            self.default_id
+        } else {
+            self.cancel_id
+        };
+        let mut order = vec![default];
+        order.extend((0..count).filter(|i| *i != default));
+        let label = |slot: usize| self.buttons[order[slot]].clone();
         let buttons = match count {
             1 => DialogButtons::One(label(0)),
             2 => DialogButtons::Two(label(0), label(1)),
@@ -192,25 +199,27 @@ impl Confirm {
         Some(ConfirmLayout {
             buttons,
             labels: self.buttons.clone(),
-            slots,
-            cancel_id: self.cancel_id,
         })
     }
 }
 
 impl ConfirmLayout {
-    /// The sidecar's index for what the OS reported, or `None` for anything
-    /// that is not one of this dialog's buttons (which [`Confirm::answer`]
-    /// turns into the cancel button).
+    /// The sidecar's index of the button the OS reports pressed, or `None` for
+    /// a dismissal or anything that is not one of this dialog's labels (which
+    /// [`Confirm::answer`] turns into the cancel button).
     pub fn pressed(&self, press: &DialogPress) -> Option<usize> {
-        let slot = |slot: usize| self.slots.get(slot).copied();
-        match (press, &self.buttons) {
-            (DialogPress::Custom(label), _) => self.labels.iter().position(|own| own == label),
-            (DialogPress::Cancel, _) => Some(self.cancel_id),
-            (DialogPress::Ok, DialogButtons::One(_) | DialogButtons::Two(..)) => slot(0),
-            (DialogPress::Yes, DialogButtons::Three(..)) => slot(0),
-            (DialogPress::No, DialogButtons::Three(..)) => slot(1),
+        match press {
+            DialogPress::Custom(label) => self.labels.iter().position(|own| own == label),
             _ => None,
+        }
+    }
+
+    /// The label in the default position, the one Return presses.
+    pub fn default_label(&self) -> &str {
+        match &self.buttons {
+            DialogButtons::One(first)
+            | DialogButtons::Two(first, _)
+            | DialogButtons::Three(first, _, _) => first,
         }
     }
 }
@@ -500,7 +509,7 @@ mod tests {
         }
     }
 
-    fn confirm(buttons: &[&str], cancel_id: usize) -> Confirm {
+    fn confirm(buttons: &[&str], default_id: usize, cancel_id: usize) -> Confirm {
         Confirm {
             id: 8,
             win_id: 1,
@@ -509,49 +518,86 @@ mod tests {
             message: "Send my keys?".into(),
             detail: None,
             buttons: buttons.iter().map(|label| label.to_string()).collect(),
-            default_id: cancel_id,
+            default_id,
             cancel_id,
         }
     }
 
     #[test]
-    fn puts_the_cancel_button_in_the_os_cancel_slot() {
-        // Cancel first: Esc (the OS's Cancel) must still be Cancel, never "Send my keys".
-        let dialog = confirm(&["Cancel", "Send my keys"], 0);
-        let layout = dialog.layout().expect("two buttons can be shown");
+    fn puts_the_default_button_where_return_presses_it() {
+        // confirmNativeAction's pages: Deny is both default and cancel, so
+        // Return must deny, never "Save provider".
+        let page = confirm(&["Deny", "Save provider"], 0, 0);
+        let layout = page.layout().expect("two buttons can be shown");
         assert_eq!(
             layout.buttons,
-            DialogButtons::Two("Send my keys".into(), "Cancel".into())
+            DialogButtons::Two("Deny".into(), "Save provider".into())
         );
-        assert_eq!(layout.pressed(&DialogPress::Cancel), Some(0));
-        assert_eq!(layout.pressed(&DialogPress::Ok), Some(1));
-        assert_eq!(
-            layout.pressed(&DialogPress::Custom("Cancel".into())),
-            Some(0)
-        );
-        assert_eq!(
-            layout.pressed(&DialogPress::Custom("Send my keys".into())),
-            Some(1)
-        );
-
-        let three = confirm(&["Keep", "Cancel", "Discard"], 1);
-        let layout = three.layout().expect("three buttons can be shown");
+        // "Keep running" with Cancel as default and cancel: Cancel goes first.
+        let keep = confirm(&["Keep running", "Cancel"], 1, 1);
+        let layout = keep.layout().expect("two buttons can be shown");
         assert_eq!(
             layout.buttons,
-            DialogButtons::Three("Keep".into(), "Discard".into(), "Cancel".into())
+            DialogButtons::Two("Cancel".into(), "Keep running".into())
         );
-        assert_eq!(layout.pressed(&DialogPress::Yes), Some(0));
-        assert_eq!(layout.pressed(&DialogPress::No), Some(2));
-        assert_eq!(layout.pressed(&DialogPress::Cancel), Some(1));
+        // A dialog that does default to its approve button keeps Electron's choice.
+        let open = confirm(&["Cancel", "Open"], 1, 0);
+        assert_eq!(open.layout().expect("shown").default_label(), "Open");
+        // A defaultId that is not a button falls back to the cancel button.
+        let stray = confirm(&["Keep", "Discard", "Cancel"], 7, 2);
+        let layout = stray.layout().expect("three buttons can be shown");
+        assert_eq!(
+            layout.buttons,
+            DialogButtons::Three("Cancel".into(), "Keep".into(), "Discard".into())
+        );
     }
 
     #[test]
-    fn answers_cancel_for_a_press_that_is_not_a_button() {
-        let dialog = confirm(&["Keep running", "Cancel"], 1);
+    fn never_puts_an_approve_button_first_when_the_default_is_cancel() {
+        let labels = ["Approve", "Deny", "Send my keys"];
+        for count in 1..=3 {
+            for cancel in 0..count {
+                let dialog = confirm(&labels[..count], cancel, cancel);
+                let layout = dialog.layout().expect("one to three buttons can be shown");
+                assert_eq!(
+                    layout.default_label(),
+                    labels[cancel],
+                    "{count} buttons, cancel {cancel}: Return must press the cancel button"
+                );
+                let first = match &layout.buttons {
+                    DialogButtons::One(first)
+                    | DialogButtons::Two(first, _)
+                    | DialogButtons::Three(first, _, _) => first.clone(),
+                };
+                assert_eq!(
+                    dialog.answer(layout.pressed(&DialogPress::Custom(first))),
+                    ShellMessage::ConfirmAnswer {
+                        id: 8,
+                        response: cancel
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn maps_a_pressed_label_back_and_answers_cancel_for_a_dismissal() {
+        let dialog = confirm(&["Keep running", "Cancel"], 1, 1);
         let layout = dialog.layout().expect("two buttons can be shown");
+        assert_eq!(
+            layout.pressed(&DialogPress::Custom("Keep running".into())),
+            Some(0)
+        );
+        assert_eq!(
+            layout.pressed(&DialogPress::Custom("Cancel".into())),
+            Some(1)
+        );
+        // Esc, closing the dialog or a failure report no label: always the cancel button.
         for press in [
+            DialogPress::Ok,
             DialogPress::Yes,
             DialogPress::No,
+            DialogPress::Cancel,
             DialogPress::Custom("Keep Running".into()),
         ] {
             assert_eq!(layout.pressed(&press), None, "{press:?}");
@@ -564,10 +610,10 @@ mod tests {
 
     #[test]
     fn refuses_to_show_a_dialog_it_cannot_show_faithfully() {
-        assert_eq!(confirm(&[], 0).layout(), None);
-        assert_eq!(confirm(&["A", "B", "C", "D"], 3).layout(), None);
-        assert_eq!(confirm(&["OK", "Cancel"], 2).layout(), None);
-        assert_eq!(confirm(&["Yes", "Yes", "Cancel"], 2).layout(), None);
+        assert_eq!(confirm(&[], 0, 0).layout(), None);
+        assert_eq!(confirm(&["A", "B", "C", "D"], 3, 3).layout(), None);
+        assert_eq!(confirm(&["OK", "Cancel"], 1, 2).layout(), None);
+        assert_eq!(confirm(&["Yes", "Yes", "Cancel"], 2, 2).layout(), None);
     }
 
     #[test]

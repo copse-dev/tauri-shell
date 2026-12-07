@@ -14,63 +14,85 @@
 // Generic over the Tauri runtime so it type-checks against the stock runtime
 // as well as Servo's.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ChildStdin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Manager, Runtime, Theme, WebviewWindow};
-use tauri_plugin_dialog::{
-    DialogExt, FileDialogBuilder, FilePath, MessageDialogButtons, MessageDialogKind,
-    MessageDialogResult,
-};
+use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
 use tauri_shell_protocol::{
     encode, speaks_this_protocol, Confirm, DialogButtons, DialogFilter, DialogPress, MenuEntry,
     ShellMessage, PROTOCOL_VERSION,
 };
 
+/// How long a held OS close waits for the sidecar's `close-answer`. A close
+/// requested again after that goes through: a sidecar that never answers (one
+/// that took this shell for one that never said hello, a window it does not
+/// know, or one that is stuck) must not leave a window that cannot close.
+pub const CLOSE_ANSWER_WAIT: Duration = Duration::from_secs(10);
+
+/// Notifications whose clicks are waited for at once. Each one holds a thread
+/// until the notification is dismissed, so past this many a notification is
+/// shown without reporting its click.
+const NOTIFICATIONS_WAITING_FOR_CLICKS: usize = 8;
+
 pub fn window_label(win_id: u64) -> String {
     format!("win-{win_id}")
 }
 
-/// The shell's end of the line: the sidecar's stdin, and what the shell knows
-/// about the sidecar on the other end.
-pub struct Line {
-    stdin: Mutex<ChildStdin>,
+/// What the shell knows about the sidecar's side of the line, behind one lock
+/// so a message that waits for the hello cannot slip past it.
+#[derive(Default)]
+struct Greeting {
     /// The sidecar said hello with this shell's protocol version.
+    protocol_2: bool,
+    /// Events for a protocol 2 sidecar that came before its hello: links the
+    /// shell was opened with, second launches.
+    waiting: Vec<ShellMessage>,
+}
+
+/// The shell's end of the line: the sidecar's stdin, and what the shell knows
+/// about the sidecar on the other end. It exists before the sidecar does, so
+/// plugins that start first (single instance) have somewhere to queue.
+#[derive(Default)]
+pub struct Line {
+    stdin: Mutex<Option<ChildStdin>>,
+    greeting: Mutex<Greeting>,
     protocol_2: AtomicBool,
-    /// Windows whose OS close is held until the sidecar's `close-answer`.
-    held_closes: Mutex<HashSet<u64>>,
+    /// Windows whose OS close is held, and since when, for the sidecar's `close-answer`.
+    held_closes: Mutex<HashMap<u64, Instant>>,
     theme_sent: AtomicBool,
-    /// Links the shell was launched with, sent once the sidecar is listening.
-    launch_urls: Mutex<Vec<String>>,
+    notifications_waiting: AtomicUsize,
 }
 
 impl Line {
-    /// Takes the sidecar's stdin and says hello on it straight away, before
-    /// anything else is written, so the sidecar knows what it is talking to
-    /// from its first line.
-    pub fn open(stdin: ChildStdin) -> Arc<Self> {
-        let line = Arc::new(Line {
-            stdin: Mutex::new(stdin),
-            protocol_2: AtomicBool::new(false),
-            held_closes: Mutex::new(HashSet::new()),
-            theme_sent: AtomicBool::new(false),
-            launch_urls: Mutex::new(Vec::new()),
-        });
-        line.send(&ShellMessage::Hello {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Line::default())
+    }
+
+    /// Takes the sidecar's stdin and says hello on it before anything else is
+    /// written, so the sidecar knows what it is talking to from its first line.
+    pub fn attach(&self, stdin: ChildStdin) {
+        if let Ok(mut slot) = self.stdin.lock() {
+            *slot = Some(stdin);
+        }
+        self.send(&ShellMessage::Hello {
             protocol: PROTOCOL_VERSION,
         });
-        line
     }
 
     pub fn send(&self, message: &ShellMessage) {
         if let Ok(mut stdin) = self.stdin.lock() {
-            let _ = stdin.write_all(encode(message).as_bytes());
-            let _ = stdin.flush();
+            if let Some(stdin) = stdin.as_mut() {
+                let _ = stdin.write_all(encode(message).as_bytes());
+                let _ = stdin.flush();
+            }
         }
     }
 
@@ -79,7 +101,8 @@ impl Line {
     }
 
     /// The sidecar's `hello`. Only a sidecar of this version gets protocol 2
-    /// events (held closes, theme, links); an older one still gets windows.
+    /// events (held closes, theme, links, second launches); an older one still
+    /// gets windows.
     pub fn sidecar_said_hello(&self, protocol: u32) {
         if !speaks_this_protocol(protocol) {
             eprintln!(
@@ -88,19 +111,28 @@ impl Line {
             );
             return;
         }
+        // The flag is set, and the queue sent, under the lock `after_hello`
+        // takes, so nothing queued in between is left behind.
+        let Ok(mut greeting) = self.greeting.lock() else {
+            return;
+        };
+        greeting.protocol_2 = true;
         self.protocol_2.store(true, Ordering::SeqCst);
-        let urls = std::mem::take(&mut *self.launch_urls.lock().expect("launch urls lock"));
-        for url in urls {
-            self.send(&ShellMessage::OpenUrl { url });
+        for message in std::mem::take(&mut greeting.waiting) {
+            self.send(&message);
         }
     }
 
-    /// A link to open: sent now if the sidecar is listening, or when it says hello.
-    pub fn open_url(&self, url: String) {
-        if self.speaks_protocol_2() {
-            self.send(&ShellMessage::OpenUrl { url });
-        } else if let Ok(mut pending) = self.launch_urls.lock() {
-            pending.push(url);
+    /// An event for a protocol 2 sidecar: sent now if it has said hello, or
+    /// when it does.
+    pub fn after_hello(&self, message: ShellMessage) {
+        let Ok(mut greeting) = self.greeting.lock() else {
+            return;
+        };
+        if greeting.protocol_2 {
+            self.send(&message);
+        } else {
+            greeting.waiting.push(message);
         }
     }
 
@@ -111,24 +143,33 @@ impl Line {
         });
     }
 
-    /// An OS close of `win_id`: whether the shell should hold it for the
-    /// sidecar's answer. A close already held is not reported again.
-    pub fn hold_close(&self, win_id: u64) -> (bool, bool) {
+    /// An OS close of `win_id`: whether to hold it for the sidecar's answer.
+    /// Every OS close is reported, so a close the sidecar missed is asked
+    /// again; one requested after [`CLOSE_ANSWER_WAIT`] without an answer goes
+    /// through.
+    pub fn hold_close(&self, win_id: u64) -> bool {
         if !self.speaks_protocol_2() {
-            return (false, true);
+            return false;
         }
-        let newly = self
-            .held_closes
-            .lock()
-            .map(|mut held| held.insert(win_id))
-            .unwrap_or(true);
-        (true, newly)
+        let Ok(mut held) = self.held_closes.lock() else {
+            return false;
+        };
+        let since = *held.entry(win_id).or_insert_with(Instant::now);
+        if since.elapsed() >= CLOSE_ANSWER_WAIT {
+            eprintln!(
+                "[shell] no close-answer for window {win_id} in {}s: closing it",
+                CLOSE_ANSWER_WAIT.as_secs()
+            );
+            held.remove(&win_id);
+            return false;
+        }
+        true
     }
 
     fn release_close(&self, win_id: u64) -> bool {
         self.held_closes
             .lock()
-            .map(|mut held| held.remove(&win_id))
+            .map(|mut held| held.remove(&win_id).is_some())
             .unwrap_or(false)
     }
 
@@ -151,12 +192,20 @@ fn window<R: Runtime>(app: &AppHandle<R>, win_id: u64) -> Option<WebviewWindow<R
 
 // ---------------------------------------------------------------------------
 // Message boxes
+//
+// Shown with rfd directly rather than through the dialog plugin. rfd reports a
+// pressed button by its label and anything else (Esc, closing the dialog, a
+// failure) as no label, on every backend. The plugin instead turns a dismissal
+// into the label of whichever button sits in the cancel position, so the
+// button order would decide what Esc means. Here the order decides only what
+// Return presses: the first button is the default on macOS (NSAlert), Windows
+// (task dialog default 0) and GTK (no default response; first in focus order).
 
-fn dialog_kind(kind: &str) -> MessageDialogKind {
+fn dialog_level(kind: &str) -> MessageLevel {
     match kind {
-        "warning" => MessageDialogKind::Warning,
-        "error" => MessageDialogKind::Error,
-        _ => MessageDialogKind::Info,
+        "warning" => MessageLevel::Warning,
+        "error" => MessageLevel::Error,
+        _ => MessageLevel::Info,
     }
 }
 
@@ -193,29 +242,36 @@ pub fn confirm<R: Runtime>(app: &AppHandle<R>, line: &Arc<Line>, confirm: Confir
         Some(detail) if !detail.is_empty() => format!("{}\n\n{detail}", confirm.message),
         _ => confirm.message.clone(),
     };
+    // rfd's button sets are only shapes here: every press comes back by label.
     let buttons = match &layout.buttons {
-        DialogButtons::One(only) => MessageDialogButtons::OkCustom(only.clone()),
-        DialogButtons::Two(first, cancel) => {
-            MessageDialogButtons::OkCancelCustom(first.clone(), cancel.clone())
+        DialogButtons::One(first) => MessageButtons::OkCustom(first.clone()),
+        DialogButtons::Two(first, second) => {
+            MessageButtons::OkCancelCustom(first.clone(), second.clone())
         }
-        DialogButtons::Three(first, second, cancel) => {
-            MessageDialogButtons::YesNoCancelCustom(first.clone(), second.clone(), cancel.clone())
+        DialogButtons::Three(first, second, third) => {
+            MessageButtons::YesNoCancelCustom(first.clone(), second.clone(), third.clone())
         }
     };
-    let mut dialog = app
-        .dialog()
-        .message(text)
-        .kind(dialog_kind(&confirm.kind))
-        .buttons(buttons)
-        .parent(&parent);
-    if let Some(title) = confirm.title.as_deref() {
-        dialog = dialog.title(title);
-    }
-    let line = line.clone();
-    dialog.show_with_result(move |result| {
-        let pressed = layout.pressed(&dialog_press(result));
-        line.send(&confirm.answer(pressed));
+    let title = confirm.title.clone().unwrap_or_default();
+    let level = dialog_level(&confirm.kind);
+    let answer_line = line.clone();
+    let shown = app.run_on_main_thread(move || {
+        let dialog = AsyncMessageDialog::new()
+            .set_level(level)
+            .set_title(title)
+            .set_description(text)
+            .set_buttons(buttons)
+            .set_parent(&parent)
+            .show();
+        std::thread::spawn(move || {
+            let result = tauri::async_runtime::block_on(dialog);
+            let pressed = layout.pressed(&dialog_press(result));
+            answer_line.send(&confirm.answer(pressed));
+        });
     });
+    if let Err(error) = shown {
+        eprintln!("[shell] could not show a confirm: {error}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -336,28 +392,40 @@ pub fn save_dialog<R: Runtime>(
 /// `notification-click`; macOS shows it without reporting clicks, since an
 /// unbundled process cannot receive them.
 pub fn notify(line: &Arc<Line>, app_name: Option<String>, id: u64, title: String, body: String) {
+    let mut notification = notify_rust::Notification::new();
+    notification.summary(&title).body(&body);
+    if let Some(name) = app_name.as_deref() {
+        notification.appname(name);
+    }
+    // Only Linux reports clicks, and waiting for one holds a thread until the
+    // notification goes away, so only so many are waited for at once.
+    let waits = cfg!(all(unix, not(target_os = "macos")))
+        && line.notifications_waiting.fetch_add(1, Ordering::SeqCst)
+            < NOTIFICATIONS_WAITING_FOR_CLICKS;
+    if !waits {
+        if cfg!(all(unix, not(target_os = "macos"))) {
+            line.notifications_waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+        if let Err(error) = notification.show() {
+            eprintln!("[shell] notification {id} failed: {error}");
+        }
+        return;
+    }
     let line = line.clone();
     std::thread::spawn(move || {
-        let mut notification = notify_rust::Notification::new();
-        notification.summary(&title).body(&body);
-        if let Some(name) = app_name.as_deref() {
-            notification.appname(name);
-        }
         #[cfg(all(unix, not(target_os = "macos")))]
-        notification.action("default", "Open");
-        match notification.show() {
-            #[cfg(all(unix, not(target_os = "macos")))]
-            Ok(handle) => handle.wait_for_action(|action| {
-                if action == "default" {
-                    line.send(&ShellMessage::NotificationClick { id });
-                }
-            }),
-            #[cfg(not(all(unix, not(target_os = "macos"))))]
-            Ok(_) => {
-                let _ = (&line, id);
+        {
+            notification.action("default", "Open");
+            match notification.show() {
+                Ok(handle) => handle.wait_for_action(|action| {
+                    if action == "default" {
+                        line.send(&ShellMessage::NotificationClick { id });
+                    }
+                }),
+                Err(error) => eprintln!("[shell] notification {id} failed: {error}"),
             }
-            Err(error) => eprintln!("[shell] notification {id} failed: {error}"),
         }
+        line.notifications_waiting.fetch_sub(1, Ordering::SeqCst);
     });
 }
 

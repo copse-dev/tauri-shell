@@ -156,7 +156,12 @@ window, an error, the shell going away) is a cancel.
 ```
 
 A shell that speaks version 2 holds an OS close until `close-answer` arrives
-for that window, once the sidecar has said hello with version 2. To an older
+for that window, once the sidecar has said hello with version 2. Every OS
+close is reported, so a close the sidecar missed is asked again. A close
+requested after ten seconds with no answer goes through, so a sidecar that
+never answers cannot leave a window that will not close. While the sidecar
+runs, the OS quit (Cmd-Q on macOS) does nothing: quitting is the sidecar's
+call, made from its own menu, and protocol 2 has no message to ask it. To an older
 sidecar the close is reported after the fact, as before. A message either end
 does not know is ignored, or, if it carries an `id`, answered with `error`.
 The same goes for a request this shell cannot read: if it has a numeric `id`,
@@ -165,18 +170,25 @@ answer.
 
 How the shell shows each piece:
 
-- **Message boxes** use the dialog plugin, parented to the window. An OS
-  message box has at most three buttons, and the sidecar's cancel button
-  always goes in the OS's cancel slot, so Esc or closing the dialog can only
-  mean cancel. A confirm the shell cannot show faithfully is answered with
-  its cancel button without asking. That covers a window that is not open,
-  more than three buttons, a `cancelId` that is not one of the buttons, and
-  two buttons with the same label.
+- **Message boxes** use rfd directly, parented to the window. The dialog
+  plugin is not used here because it reports Esc as the label of whichever
+  button sits in the cancel position.
+  - **Return:** the `defaultId` button goes first, because Return presses the
+    first button on macOS (NSAlert), Windows (task dialog) and GTK. When
+    `defaultId` is not a button, the cancel button goes first.
+  - **Esc and closing:** only a press, reported by its label, counts. Esc,
+    closing the dialog or a failure is answered with `cancelId`. On macOS, Esc
+    only works on a button titled "Cancel".
+  - **Not shown:** a confirm the shell cannot show faithfully is answered
+    with its cancel button without asking. That covers a window that is not
+    open, more than three buttons, a `cancelId` that is not one of the
+    buttons, and two buttons with the same label.
 - **File pickers** also use the dialog plugin. `defaultPath` is a directory
   to start in, or a file to suggest.
-- **Notifications** use `notify-rust`. On Linux a click is reported. On
-  macOS clicks are not reported, because an unbundled process cannot
-  receive them.
+- **Notifications** use `notify-rust`. On Linux a click is reported, for up
+  to eight notifications at a time; each one holds a thread until it is
+  dismissed. On macOS clicks are not reported, because an unbundled process
+  cannot receive them.
 - **The app menu** replaces the window menu. On macOS it goes on top of
   Tauri's default menu, because that menu holds the copy, paste and quit
   roles. A sidecar submenu with the same label as a default one is merged
@@ -188,7 +200,8 @@ How the shell shows each piece:
   sidecar's hello waits for it.
 - **Second launches:** with `TAURI_SHELL_INSTANCE_ID` set (a reverse-DNS
   name, one per profile), a second launch with the same id hands its
-  arguments to the first as `second-launch` and exits. On Linux a link
+  arguments to the first as `second-launch` and exits. Like a link, it
+  waits for the sidecar's hello. On Linux a link
   arrives that way, in the arguments. Without the id every launch runs, and
   the sidecar's own profile lock refuses a second client of a profile.
 

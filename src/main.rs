@@ -117,15 +117,14 @@ fn create_window(
                 WindowEvent::CloseRequested { api, .. } => {
                     // A sidecar of protocol 2 decides: the OS close is held
                     // until its `close-answer`, as Electron's close event lets
-                    // main keep a window open. An older sidecar is told after
-                    // the fact, as it always was.
-                    let (hold, report) = line.hold_close(win_id);
-                    if hold {
+                    // main keep a window open. Every close is reported, so one
+                    // the sidecar missed is asked again, and one that has gone
+                    // unanswered for `CLOSE_ANSWER_WAIT` goes through. An older
+                    // sidecar is told after the fact, as it always was.
+                    if line.hold_close(win_id) {
                         api.prevent_close();
                     }
-                    if report {
-                        line.window_event(win_id, "close-requested");
-                    }
+                    line.window_event(win_id, "close-requested");
                 }
                 WindowEvent::Destroyed => {
                     line.window_event(win_id, "closed");
@@ -393,7 +392,7 @@ const FIRST_WINDOW_GRACE: std::time::Duration = std::time::Duration::from_secs(1
 /// ends a second launch during plugin setup, and a sidecar started before that
 /// would be left running with nobody on its line. Nothing reaches the sidecar
 /// before this hello, and the reader starts only after it is written.
-fn spawn_sidecar() -> std::io::Result<(Child, Arc<Line>)> {
+fn spawn_sidecar(line: &Line) -> std::io::Result<Child> {
     let node = std::env::var("TAURI_SHELL_SIDECAR_NODE").unwrap_or_else(|_| "node".to_string());
     let entry = sidecar_entry()?;
     let mut child = Command::new(node)
@@ -402,8 +401,8 @@ fn spawn_sidecar() -> std::io::Result<(Child, Arc<Line>)> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
-    let line = Line::open(child.stdin.take().expect("sidecar stdin is piped"));
-    Ok((child, line))
+    line.attach(child.stdin.take().expect("sidecar stdin is piped"));
+    Ok(child)
 }
 
 fn read_sidecar(
@@ -513,14 +512,18 @@ fn main() {
         root.display()
     );
 
+    // The line exists before the app does: the single-instance plugin can
+    // report a second launch before the sidecar is spawned, and that launch
+    // waits for the sidecar's hello rather than being dropped.
+    let line = Line::new();
     let instance = instance_id();
-    let mut builder = tauri::Builder::<ServoRuntime>::new();
+    let mut builder = tauri::Builder::<ServoRuntime>::new().manage(line.clone());
     // First, as the plugin asks: a second launch exits before anything else
     // starts, the sidecar included.
     if instance.is_some() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
             if let Some(line) = app.try_state::<Arc<Line>>() {
-                line.send(&ShellMessage::SecondLaunch { argv, cwd });
+                line.after_hello(ShellMessage::SecondLaunch { argv, cwd });
             }
         }));
     }
@@ -569,19 +572,23 @@ fn main() {
             }
         })
         .setup(move |app| {
-            let (child, line) = spawn_sidecar()?;
-            app.manage(line.clone());
+            let child = spawn_sidecar(&line)?;
             // Links the shell was opened with, then links opened while it runs
-            // (macOS reports both through the deep-link plugin).
+            // (macOS reports both through the deep-link plugin). Each waits
+            // for the sidecar's hello.
             if let Ok(Some(urls)) = app.deep_link().get_current() {
                 for url in urls {
-                    line.open_url(url.to_string());
+                    line.after_hello(ShellMessage::OpenUrl {
+                        url: url.to_string(),
+                    });
                 }
             }
             let link_line = line.clone();
             app.deep_link().on_open_url(move |event| {
                 for url in event.urls() {
-                    link_line.open_url(url.to_string());
+                    link_line.after_hello(ShellMessage::OpenUrl {
+                        url: url.to_string(),
+                    });
                 }
             });
             read_sidecar(app.handle().clone(), child, line, alive_for_setup);
@@ -607,7 +614,9 @@ fn main() {
         if let RunEvent::ExitRequested { api, .. } = event {
             // No windows exist until the sidecar asks for one, and windows may
             // all close while the sidecar keeps working; only a dead sidecar
-            // ends the shell.
+            // ends the shell. That includes Cmd-Q on macOS: the quit is the
+            // sidecar's to make (its menu's Quit), and there is no protocol
+            // message yet to ask it, so the OS quit does nothing.
             if sidecar_alive.load(Ordering::SeqCst) {
                 api.prevent_exit();
             }

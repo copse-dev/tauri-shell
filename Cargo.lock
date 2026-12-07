@@ -9475,6 +9475,7 @@ name = "tauri-shell"
 version = "0.1.0"
 dependencies = [
  "notify-rust",
+ "rfd",
  "serde_json",
  "tauri",
  "tauri-build",
