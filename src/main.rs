@@ -428,11 +428,25 @@ fn read_sidecar(
     });
 
     std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for text in reader.lines() {
-            let Ok(text) = text else { break };
+        let mut reader = BufReader::new(stdout);
+        let mut bytes = Vec::new();
+        loop {
+            // Bytes, decoded lossily: one line of the sidecar's logging that is
+            // not UTF-8 must not end the reader, and with it the shell.
+            bytes.clear();
+            match reader.read_until(b'\n', &mut bytes) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    eprintln!("[shell] reading the sidecar's stdout failed: {error}");
+                    break;
+                }
+            }
+            let decoded = String::from_utf8_lossy(&bytes);
+            let text = decoded.trim_end_matches(['\n', '\r']);
             line.heard_from_sidecar();
-            match decode_sidecar_line(&text) {
+            match decode_sidecar_line(text) {
                 SidecarLine::Log(log) => println!("[sidecar] {log}"),
                 SidecarLine::Message(message) => {
                     if matches!(message, SidecarMessage::CreateWindow { .. }) {
