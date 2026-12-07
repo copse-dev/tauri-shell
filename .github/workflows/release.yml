@@ -37,13 +37,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
+      # The tag asked for, not the default branch: a dispatch for an existing
+      # tag must build that tag.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
       - name: install WebKitGTK build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev
       - uses: dtolnay/rust-toolchain@1.95.0
-      - run: cargo build --release --no-default-features --features system-webview
+      # Locked: this build resolves nothing (no Servo git dependencies), so the
+      # committed lock is complete and a release must build exactly it.
+      - run: cargo build --release --locked --no-default-features --features system-webview
       - name: package
         run: |
           set -euo pipefail
@@ -81,7 +87,11 @@ jobs:
     timeout-minutes: 180
 
     steps:
+      # The tag asked for, not the default branch: a dispatch for an existing
+      # tag must build that tag.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
       - name: install Servo build dependencies (linux only)
         if: runner.os == 'Linux'

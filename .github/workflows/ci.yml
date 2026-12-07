@@ -69,10 +69,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: clippy
-      - run: cargo clippy --no-default-features --features system-webview -- -D warnings
-      - run: cargo build --no-default-features --features system-webview
-      - name: the lock stays as committed
-        run: git diff --exit-code Cargo.lock
+      - run: cargo clippy --locked --no-default-features --features system-webview -- -D warnings
+      - run: cargo build --locked --no-default-features --features system-webview
 
   build:
     name: build the shell
