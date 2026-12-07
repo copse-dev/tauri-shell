@@ -38,6 +38,21 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
+  # The line protocol and the frontend's capability set, without Servo: the
+  # protocol crate is its own workspace and builds in seconds.
+  protocol:
+    name: protocol and capabilities
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --manifest-path protocol/Cargo.toml --check
+      - run: cargo clippy --manifest-path protocol/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path protocol/Cargo.toml
+
   build:
     name: build the shell
     runs-on: ubuntu-latest

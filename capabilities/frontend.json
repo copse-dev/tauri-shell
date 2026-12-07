@@ -1,0 +1,6 @@
+{
+  "identifier": "frontend",
+  "description": "What the page in any window may ask Tauri for: nothing. The page reaches the app only through its sidecar; native dialogs, notifications, the menu and the trash are the sidecar's to ask for, over the shell's stdio, so a page script can neither open nor answer one. protocol/tests/frontend_capabilities.rs keeps this empty.",
+  "windows": ["*"],
+  "permissions": []
+}

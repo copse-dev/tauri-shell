@@ -105,6 +105,68 @@ simply never asks for a window, and you get a process that starts and shows
 nothing. So the shell says so if no `create-window` arrives within fifteen
 seconds.
 
+## Protocol 2: the native pieces
+
+Version 2 of the line moves the native pieces around a window into the shell:
+message boxes, file pickers, notifications, the app menu, the trash, the OS
+theme and links. It is defined, with its codec, in [`protocol/`](protocol/), a
+crate of its own so it builds and tests without Servo. **This binary does not
+speak it yet**: wiring it into `src/main.rs`, with the single-instance and
+deep-link plugins, is the next change, and the release that carries it is
+the first to say `hello`.
+
+Both ends open with `hello` and the version they speak:
+
+```jsonc
+{"op":"hello","protocol":2}
+```
+
+A sidecar treats a shell that never says hello, or names another version, as
+one that cannot show a native dialog: every dialog it would have asked for is
+answered with its cancel button. That is the point of the design. A
+confirmation such as "Send my keys" is answered by the OS dialog the shell
+shows and by nothing else, and anything short of the user's answer (no
+window, an error, the shell going away) is a cancel.
+
+**Sidecar → shell** (each `id` is the sidecar's, echoed in the answer)
+
+```jsonc
+{"op":"confirm","id":1,"winId":1,"type":"warning","message":"…","detail":"…",
+ "buttons":["Keep running","Cancel"],"defaultId":1,"cancelId":1}
+{"op":"open-dialog","id":2,"winId":1,"directory":true,"multiple":false,"filters":[]}
+{"op":"save-dialog","id":3,"winId":1,"defaultPath":"/home/me/notes.md","filters":[]}
+{"op":"notify","id":4,"title":"Done","body":"…"}
+{"op":"menu","items":[{"id":"m.0","label":"File","enabled":true,"items":[{"separator":true}]}]}
+{"op":"trash","id":5,"path":"/home/me/old"}
+{"op":"close-answer","winId":1,"close":false}
+```
+
+**Shell → sidecar**
+
+```jsonc
+{"op":"confirm-answer","id":1,"response":0}
+{"op":"dialog-answer","id":2,"paths":["/home/me/project"]}   // null: cancelled
+{"op":"trash-answer","id":5,"ok":true}
+{"op":"error","id":1,"message":"no display"}                // any request: a cancel
+{"op":"notification-click","id":4}
+{"op":"menu-click","id":"m.0"}
+{"op":"theme","dark":true}
+{"op":"open-url","url":"copse://thread/1"}
+{"op":"second-launch","argv":["…"],"cwd":"/home/me"}
+```
+
+A shell that speaks version 2 holds an OS close until `close-answer` arrives
+for that window. A message either end does not know is ignored, or, if it
+carries an `id`, answered with `error`.
+
+## The frontend gets no Tauri capabilities
+
+[`capabilities/frontend.json`](capabilities/frontend.json) grants the page in
+every window nothing: no dialog, shell, filesystem or notification
+permission, so a page script can neither open a native dialog nor answer one.
+`protocol/tests/frontend_capabilities.rs` fails CI if a permission is added,
+or if `tauri.conf.json` enables another capability or `withGlobalTauri`.
+
 ## Why the frontend is served, not embedded
 
 `tauri_build` normally bakes `frontendDist` into the executable, which would
