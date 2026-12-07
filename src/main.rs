@@ -14,43 +14,25 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+mod native;
 
-use serde::Deserialize;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use native::{window_label, Line};
 use tauri::utils::config::Color;
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_deep_link::DeepLinkExt;
+use tauri_shell_protocol::{
+    answer_malformed, answer_unknown, decode_sidecar_line, ShellMessage, SidecarLine,
+    SidecarMessage, PREFIX,
+};
 
 type ServoRuntime = tauri_runtime_servo::Servo<tauri::EventLoopMessage>;
-
-/// Prefix marking protocol lines on the sidecar's stdout; everything else is
-/// passed through as sidecar logging.
-const PREFIX: &str = "@tauri-shell ";
-
-#[derive(Deserialize)]
-#[serde(tag = "op")]
-enum SidecarMessage {
-    #[serde(rename = "create-window", rename_all = "camelCase")]
-    CreateWindow {
-        win_id: u64,
-        url: String,
-        width: Option<f64>,
-        height: Option<f64>,
-        min_width: Option<f64>,
-        min_height: Option<f64>,
-        title: Option<String>,
-        show: Option<bool>,
-        background_color: Option<String>,
-    },
-    #[serde(rename = "window", rename_all = "camelCase")]
-    Window { win_id: u64, action: String },
-}
-
-type SharedStdin = Arc<Mutex<std::process::ChildStdin>>;
 
 /// `#rrggbb` / `#rgb` as the sidecar sends it, to a Tauri colour. Returns None
 /// for anything unparseable so a malformed value simply leaves the default.
@@ -70,22 +52,10 @@ fn parse_hex_color(value: &str) -> Option<Color> {
     Some(Color(r, g, b, 255))
 }
 
-fn window_label(win_id: u64) -> String {
-    format!("win-{win_id}")
-}
-
-fn send_window_event(stdin: &SharedStdin, win_id: u64, event: &str) {
-    if let Ok(mut guard) = stdin.lock() {
-        let line =
-            format!("{{\"op\":\"window-event\",\"winId\":{win_id},\"event\":\"{event}\"}}\n");
-        let _ = guard.write_all(line.as_bytes());
-        let _ = guard.flush();
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn create_window(
     handle: &AppHandle<ServoRuntime>,
-    stdin: &SharedStdin,
+    line: &Arc<Line>,
     win_id: u64,
     url: String,
     width: Option<f64>,
@@ -139,17 +109,30 @@ fn create_window(
     }
     match builder.build() {
         Ok(window) => {
-            let stdin = stdin.clone();
+            if let Ok(theme) = window.theme() {
+                line.theme(theme, false);
+            }
+            let line = line.clone();
             window.on_window_event(move |event| match event {
-                WindowEvent::CloseRequested { .. } => {
-                    send_window_event(&stdin, win_id, "close-requested");
+                WindowEvent::CloseRequested { api, .. } => {
+                    // A sidecar of protocol 2 decides: the OS close is held
+                    // until its `close-answer`, as Electron's close event lets
+                    // main keep a window open. Every close is reported, so one
+                    // the sidecar missed is asked again, and one that has gone
+                    // unanswered for `CLOSE_ANSWER_WAIT` goes through. An older
+                    // sidecar is told after the fact, as it always was.
+                    if line.hold_close(win_id) {
+                        api.prevent_close();
+                    }
+                    line.window_event(win_id, "close-requested");
                 }
                 WindowEvent::Destroyed => {
-                    send_window_event(&stdin, win_id, "closed");
+                    line.window_event(win_id, "closed");
                 }
                 WindowEvent::Focused(focused) => {
-                    send_window_event(&stdin, win_id, if *focused { "focus" } else { "blur" });
+                    line.window_event(win_id, if *focused { "focus" } else { "blur" });
                 }
+                WindowEvent::ThemeChanged(theme) => line.theme(*theme, true),
                 _ => {}
             });
         }
@@ -159,10 +142,11 @@ fn create_window(
 
 fn handle_sidecar_message(
     handle: &AppHandle<ServoRuntime>,
-    stdin: &SharedStdin,
+    line: &Arc<Line>,
     message: SidecarMessage,
 ) {
     match message {
+        SidecarMessage::Hello { protocol } => line.sidecar_said_hello(protocol),
         SidecarMessage::CreateWindow {
             win_id,
             url,
@@ -175,12 +159,12 @@ fn handle_sidecar_message(
             background_color,
         } => {
             let handle = handle.clone();
-            let stdin = stdin.clone();
+            let line = line.clone();
             // Window creation must happen on the main thread on macOS/Windows.
             let _ = handle.clone().run_on_main_thread(move || {
                 create_window(
                     &handle,
-                    &stdin,
+                    &line,
                     win_id,
                     url,
                     width,
@@ -215,6 +199,45 @@ fn handle_sidecar_message(
                     eprintln!("[shell] window action '{action}' failed: {error}");
                 }
             });
+        }
+        SidecarMessage::Confirm(confirm) => native::confirm(handle, line, confirm),
+        SidecarMessage::OpenDialog {
+            id,
+            win_id,
+            title,
+            default_path,
+            directory,
+            multiple,
+            filters,
+        } => native::open_dialog(
+            handle,
+            line,
+            id,
+            win_id,
+            title,
+            default_path,
+            directory,
+            multiple,
+            filters,
+        ),
+        SidecarMessage::SaveDialog {
+            id,
+            win_id,
+            title,
+            default_path,
+            filters,
+        } => native::save_dialog(handle, line, id, win_id, title, default_path, filters),
+        SidecarMessage::Notify { id, title, body } => {
+            native::notify(line, app_name(), id, title, body)
+        }
+        SidecarMessage::Menu { items } => {
+            if let Err(error) = native::set_menu(handle, &items) {
+                eprintln!("[shell] could not set the app menu: {error}");
+            }
+        }
+        SidecarMessage::Trash { id, path } => native::trash(line, id, path),
+        SidecarMessage::CloseAnswer { win_id, close } => {
+            native::close_answer(handle, line, win_id, close)
         }
     }
 }
@@ -363,7 +386,13 @@ fn sidecar_entry() -> std::io::Result<PathBuf> {
 /// mystery.
 const FIRST_WINDOW_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
-fn spawn_sidecar(handle: AppHandle<ServoRuntime>, alive: Arc<AtomicBool>) -> std::io::Result<()> {
+/// Starts the sidecar and says hello on its stdin before anything else.
+///
+/// It runs from the setup hook, after the plugins: the single-instance plugin
+/// ends a second launch during plugin setup, and a sidecar started before that
+/// would be left running with nobody on its line. Nothing reaches the sidecar
+/// before this hello, and the reader starts only after it is written.
+fn spawn_sidecar(line: &Line) -> std::io::Result<Child> {
     let node = std::env::var("TAURI_SHELL_SIDECAR_NODE").unwrap_or_else(|_| "node".to_string());
     let entry = sidecar_entry()?;
     let mut child = Command::new(node)
@@ -372,10 +401,16 @@ fn spawn_sidecar(handle: AppHandle<ServoRuntime>, alive: Arc<AtomicBool>) -> std
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
+    line.attach(child.stdin.take().expect("sidecar stdin is piped"));
+    Ok(child)
+}
 
-    let stdin: SharedStdin = Arc::new(Mutex::new(
-        child.stdin.take().expect("sidecar stdin is piped"),
-    ));
+fn read_sidecar(
+    handle: AppHandle<ServoRuntime>,
+    mut child: Child,
+    line: Arc<Line>,
+    alive: Arc<AtomicBool>,
+) {
     let stdout = child.stdout.take().expect("sidecar stdout is piped");
 
     let asked_for_a_window = Arc::new(AtomicBool::new(false));
@@ -393,21 +428,47 @@ fn spawn_sidecar(handle: AppHandle<ServoRuntime>, alive: Arc<AtomicBool>) -> std
     });
 
     std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            let Some(payload) = line.strip_prefix(PREFIX) else {
-                println!("[sidecar] {line}");
-                continue;
-            };
-            match serde_json::from_str::<SidecarMessage>(payload) {
-                Ok(message) => {
+        let mut reader = BufReader::new(stdout);
+        let mut bytes = Vec::new();
+        loop {
+            // Bytes, decoded lossily: one line of the sidecar's logging that is
+            // not UTF-8 must not end the reader, and with it the shell.
+            bytes.clear();
+            match reader.read_until(b'\n', &mut bytes) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    eprintln!("[shell] reading the sidecar's stdout failed: {error}");
+                    break;
+                }
+            }
+            let decoded = String::from_utf8_lossy(&bytes);
+            let text = decoded.trim_end_matches(['\n', '\r']);
+            line.heard_from_sidecar();
+            match decode_sidecar_line(text) {
+                SidecarLine::Log(log) => println!("[sidecar] {log}"),
+                SidecarLine::Message(message) => {
                     if matches!(message, SidecarMessage::CreateWindow { .. }) {
                         asked_for_a_window.store(true, Ordering::SeqCst);
                     }
-                    handle_sidecar_message(&handle, &stdin, message)
+                    handle_sidecar_message(&handle, &line, message)
                 }
-                Err(error) => eprintln!("[shell] bad sidecar message: {error}: {payload}"),
+                // A newer sidecar's request, or one this shell cannot read, is
+                // answered with `error` when it has an id, which the sidecar
+                // takes as a cancel, so nothing waits on it forever.
+                SidecarLine::Unknown { op, id } => {
+                    eprintln!("[shell] unknown sidecar message '{op}'");
+                    if let Some(answer) = answer_unknown(&op, id) {
+                        line.send(&answer);
+                    }
+                }
+                SidecarLine::Malformed { id, error } => {
+                    eprintln!("[shell] bad sidecar message: {error}: {text}");
+                    if let Some(answer) = answer_malformed(id, &error) {
+                        line.send(&answer);
+                    }
+                }
             }
         }
         // Sidecar stdout closed: the app process is gone; take the shell down.
@@ -416,8 +477,43 @@ fn spawn_sidecar(handle: AppHandle<ServoRuntime>, alive: Arc<AtomicBool>) -> std
         let _ = child.wait();
         handle.exit(0);
     });
+}
 
-    Ok(())
+/// Keys the single-instance plugin, when set: a second launch with the same
+/// id hands its arguments to the first (`second-launch`) and exits.
+///
+/// Opt-in rather than keyed on the bundle identifier, because one published
+/// binary hosts any app, and one app may run one shell per profile: the
+/// sidecar's own profile lock is what refuses a second client of a profile,
+/// so the host sets an id per profile. Validated as a D-Bus name, which is
+/// what it becomes on Linux.
+fn instance_id() -> Option<String> {
+    let configured = std::env::var("TAURI_SHELL_INSTANCE_ID").unwrap_or_default();
+    let configured = configured.trim();
+    if configured.is_empty() {
+        return None;
+    }
+    let valid = configured.len() <= 64
+        && configured.contains('.')
+        && configured.split('.').all(|element| {
+            element
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && element
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        });
+    if valid {
+        Some(configured.to_string())
+    } else {
+        eprintln!(
+            "[shell] ignoring unusable TAURI_SHELL_INSTANCE_ID '{configured}' \
+             (want a reverse-DNS name such as com.example.app.profile1); \
+             second launches will not be forwarded"
+        );
+        None
+    }
 }
 
 fn main() {
@@ -431,7 +527,33 @@ fn main() {
         root.display()
     );
 
-    let app = tauri::Builder::<ServoRuntime>::new()
+    // The line exists before the app does: the single-instance plugin can
+    // report a second launch before the sidecar is spawned, and that launch
+    // waits for the sidecar's hello rather than being dropped.
+    let line = Line::new();
+    let instance = instance_id();
+    let mut builder = tauri::Builder::<ServoRuntime>::new().manage(line.clone());
+    // First, as the plugin asks: a second launch exits before anything else
+    // starts, the sidecar included.
+    if instance.is_some() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            if let Some(line) = app.try_state::<Arc<Line>>() {
+                line.after_hello(ShellMessage::SecondLaunch { argv, cwd });
+            }
+        }));
+    }
+    // The page is granted none of these plugins' commands
+    // (capabilities/frontend.json); only the shell calls them.
+    let app = builder
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_deep_link::init())
+        .on_menu_event(|app, event| {
+            if let Some(line) = app.try_state::<Arc<Line>>() {
+                line.send(&ShellMessage::MenuClick {
+                    id: event.id().as_ref().to_string(),
+                });
+            }
+        })
         // Servo cannot read custom protocol request bodies; route Tauri's own
         // internal invokes through the postMessage bridge (the app's IPC does
         // not use Tauri invokes at all — it rides the sidecar WebSocket).
@@ -465,11 +587,36 @@ fn main() {
             }
         })
         .setup(move |app| {
-            spawn_sidecar(app.handle().clone(), alive_for_setup)?;
+            let child = spawn_sidecar(&line)?;
+            // Links the shell was opened with, then links opened while it runs
+            // (macOS reports both through the deep-link plugin). Each waits
+            // for the sidecar's hello.
+            if let Ok(Some(urls)) = app.deep_link().get_current() {
+                for url in urls {
+                    line.after_hello(ShellMessage::OpenUrl {
+                        url: url.to_string(),
+                    });
+                }
+            }
+            let link_line = line.clone();
+            app.deep_link().on_open_url(move |event| {
+                for url in event.urls() {
+                    link_line.after_hello(ShellMessage::OpenUrl {
+                        url: url.to_string(),
+                    });
+                }
+            });
+            read_sidecar(app.handle().clone(), child, line, alive_for_setup);
             Ok(())
         })
         .build({
             let mut context = tauri::generate_context!();
+            if let Some(id) = instance.as_ref() {
+                // The single-instance plugin keys its socket (macOS) and D-Bus
+                // name (Linux) on the identifier.
+                context.config_mut().identifier = id.clone();
+                println!("[shell] single instance as '{id}'");
+            }
             if let Some(name) = app_name() {
                 println!("[shell] presenting as '{name}'");
                 context.package_info_mut().name = name;
@@ -482,7 +629,9 @@ fn main() {
         if let RunEvent::ExitRequested { api, .. } = event {
             // No windows exist until the sidecar asks for one, and windows may
             // all close while the sidecar keeps working; only a dead sidecar
-            // ends the shell.
+            // ends the shell. That includes Cmd-Q on macOS: the quit is the
+            // sidecar's to make (its menu's Quit), and there is no protocol
+            // message yet to ask it, so the OS quit does nothing.
             if sidecar_alive.load(Ordering::SeqCst) {
                 api.prevent_exit();
             }
