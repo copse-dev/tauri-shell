@@ -15,20 +15,23 @@ repository = "https://github.com/copse-dev/tauri-shell"
 # Distributed as a release binary, not a crate.
 publish = false
 
+# tauri, tauri-build and tauri-runtime move together, and tauri-runtime-servo
+# implements tauri-runtime 2.11's traits. Held to the 2.11 line (and tauri-build
+# to the 2.6 line that ships with it), so a dependency that would accept a newer
+# tauri cannot pull the runtime traits forward under the Servo runtime.
 [build-dependencies]
-tauri-build = "2"
+tauri-build = "~2.6"
 
 [dependencies]
-tauri = { version = "2.11", default-features = false, features = [
+tauri = { version = "~2.11", default-features = false, features = [
   "common-controls-v6",
 ] }
 tauri-runtime-servo = "0.1"
 serde_json = "1"
 # The line protocol: messages, codec and the cancel rule, tested without Servo.
 tauri-shell-protocol = { path = "protocol" }
-# Native pieces the sidecar asks for. Held to the releases that still accept
-# tauri 2.11, because tauri-runtime-servo implements tauri-runtime 2.11's traits
-# and a plugin needing tauri 2.12 would pull the runtime traits forward.
+# Native pieces the sidecar asks for, on the releases that still accept tauri
+# 2.11 (see the note on tauri-build above).
 tauri-plugin-dialog = "~2.7"
 tauri-plugin-single-instance = "~2.4"
 tauri-plugin-deep-link = "~2.4"
