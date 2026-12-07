@@ -443,10 +443,13 @@ pub fn notify(line: &Arc<Line>, app_name: Option<String>, id: u64, title: String
             line.notifications_waiting.fetch_sub(1, Ordering::SeqCst);
         }
         // Off the line's reader thread: a first show can be slow (macOS).
+        // No click will be reported, so the sidecar can drop its handler.
+        let line = line.clone();
         std::thread::spawn(move || {
             if let Err(error) = notification.show() {
                 eprintln!("[shell] notification {id} failed: {error}");
             }
+            line.send(&ShellMessage::NotificationClosed { id });
         });
         return;
     }
@@ -455,13 +458,19 @@ pub fn notify(line: &Arc<Line>, app_name: Option<String>, id: u64, title: String
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             notification.action("default", "Open");
+            let mut clicked = false;
             match notification.show() {
                 Ok(handle) => handle.wait_for_action(|action| {
                     if action == "default" {
+                        clicked = true;
                         line.send(&ShellMessage::NotificationClick { id });
                     }
                 }),
                 Err(error) => eprintln!("[shell] notification {id} failed: {error}"),
+            }
+            // Dismissed, expired or never shown: the sidecar drops its handler.
+            if !clicked {
+                line.send(&ShellMessage::NotificationClosed { id });
             }
         }
         line.notifications_waiting.fetch_sub(1, Ordering::SeqCst);

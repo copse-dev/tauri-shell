@@ -374,6 +374,10 @@ pub enum ShellMessage {
     Error { id: u64, message: String },
     #[serde(rename = "notification-click")]
     NotificationClick { id: u64 },
+    /// Notification `id` will report no click: it went away without one, or
+    /// this OS does not report clicks. The sidecar drops its handler.
+    #[serde(rename = "notification-closed")]
+    NotificationClosed { id: u64 },
     #[serde(rename = "menu-click")]
     MenuClick { id: String },
     #[serde(rename = "theme")]
@@ -943,6 +947,10 @@ mod tests {
                 cwd: "/".into()
             }),
             "{\"op\":\"second-launch\",\"argv\":[\"copse://thread/1\"],\"cwd\":\"/\"}\n"
+        );
+        assert_eq!(
+            encode(&ShellMessage::NotificationClosed { id: 4 }),
+            "{\"op\":\"notification-closed\",\"id\":4}\n"
         );
     }
 }

@@ -149,6 +149,7 @@ window, an error, the shell going away) is a cancel.
 {"op":"trash-answer","id":5,"ok":true}
 {"op":"error","id":1,"message":"no display"}                // any request: a cancel
 {"op":"notification-click","id":4}
+{"op":"notification-closed","id":4}                         // no click will come
 {"op":"menu-click","id":"m.0"}
 {"op":"theme","dark":true}
 {"op":"open-url","url":"copse://thread/1"}
@@ -191,7 +192,9 @@ How the shell shows each piece:
 - **Notifications** use `notify-rust`. On Linux a click is reported, for up
   to eight notifications at a time; each one holds a thread until it is
   dismissed. On macOS clicks are not reported, because an unbundled process
-  cannot receive them.
+  cannot receive them. Once a notification can report no click (dismissed,
+  not waited for, or on an OS without clicks), the shell sends
+  `notification-closed`, and the sidecar drops its handler.
 - **The app menu** replaces Tauri's menu. An entry with a `role` (`copy`,
   `undo`, `minimize`, `hide`, …) becomes the OS's own item, where the OS has
   one: Linux has only cut, copy, paste, select all and About. Elsewhere a
