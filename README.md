@@ -263,10 +263,25 @@ than a silent no-op, so the feature and the overrides cannot drift apart
 unnoticed. To build against stock published libservo instead:
 
 ```bash
-cargo build --release --no-default-features
+cargo build --release --no-default-features --features servo
 ```
 
 Expect the first build to take the better part of an hour: it compiles Servo.
+
+### The system webview, for automation
+
+`tauri-driver` drives WebKitGTK, not Servo, so the app's windowed end-to-end
+suite needs a shell on the OS's own webview. The `system-webview` feature
+builds one: the same shell and protocol, with wry (WebKitGTK on Linux) in
+place of Servo, and no Servo compiled at all, so it builds in minutes:
+
+```bash
+cargo build --release --no-default-features --features system-webview
+```
+
+Exactly one engine is allowed; both, or neither, is a compile error. CI
+builds this one beside the Servo build, and a release attaches it on Linux as
+`tauri-shell-webview-linux-x86_64.tar.gz`. It is a test build: ship Servo.
 
 ## Licence
 

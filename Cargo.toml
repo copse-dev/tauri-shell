@@ -26,7 +26,8 @@ tauri-build = "~2.6"
 tauri = { version = "~2.11", default-features = false, features = [
   "common-controls-v6",
 ] }
-tauri-runtime-servo = "0.1"
+# Optional: the `system-webview` build has no Servo in it at all.
+tauri-runtime-servo = { version = "0.1", optional = true }
 serde_json = "1"
 # The line protocol: messages, codec and the cancel rule, tested without Servo.
 tauri-shell-protocol = { path = "protocol" }
@@ -50,8 +51,15 @@ rfd = { version = "0.16", default-features = false, features = ["gtk3"] }
 # enabling this against a stock libservo is a compile error rather than a
 # silent no-op, because the pref it sets is a struct field only the patched
 # tree has. `--no-default-features` builds against stock published libservo.
+#
+# Exactly one engine: `servo` (Servo, the default) or `system-webview`
+# (the OS's own webview through wry: WebKitGTK on Linux). The system webview
+# is what `tauri-driver` can drive, so it is the build the app's windowed e2e
+# suite runs; `cargo build --no-default-features --features system-webview`.
 default = ["patched-servo"]
-patched-servo = ["tauri-runtime-servo/patched-servo"]
+servo = ["dep:tauri-runtime-servo"]
+patched-servo = ["servo", "tauri-runtime-servo/patched-servo"]
+system-webview = ["tauri/wry"]
 
 # The patched engine, as `tauri-runtime-patches` branches on the org's forks.
 # This is the block tauri-runtime-servo's README publishes under "Using a
